@@ -1,0 +1,2 @@
+# build output — never commit the binary (see README.md)
+/gerrit-sshsig
