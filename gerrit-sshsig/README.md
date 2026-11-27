@@ -79,8 +79,9 @@ registered SSH keys (fetched from Gerrit's internal REST API, cached for
 
 ## Deploy order
 
-How the service process is supervised is up to the operator; no unit file is
-shipped.
+The service is a small single-binary Go program; process supervision is up to the
+operator. A NixOS module shipped by the flake in `../flake.nix` runs it as a
+systemd service (`services.gerrit-sshsig`); alternatively build and run it by hand.
 
 1. Build (`CGO_ENABLED=0 go build -o gerrit-sshsig .`), install the binary, and run it
    with `--gerrit-url http://127.0.0.1:8080`. Check `curl -s 127.0.0.1:8099/healthz`
