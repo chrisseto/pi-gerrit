@@ -4,6 +4,7 @@ Single-file pi extension (`pi-gerrit.ts`) for doing code review with jj and Gerr
 
 - `/gerrit-review [revset]` runs `jj gerrit upload -r <revset>` (default `trunk()..@`), then watches the uploaded changes.
 - `/gerrit-review` with no arguments while a watcher is running stops it.
+- `/gerrit-review --dry-run [revset]` (or `-n`) runs `jj gerrit upload --dry-run` and lists each commit it would push with its Change-Id and whether it updates an existing Gerrit change or creates a new one. Nothing is pushed, and the watcher isn't started, stopped or changed. With no revset it previews the watched revset if one is running, else `trunk()..@`. Gerrit credentials are optional for a dry run; without them the existing-change lookup is skipped.
 - Every 30s the extension polls Gerrit's REST API. When someone else comments or votes, it injects a prompt into the session once the agent is idle. The agent fixes the code with `jj new <change>` + `jj squash --into <change>`, re-uploads with the `gerrit_upload` tool, and resolves or replies to threads with `gerrit_reply`.
 - The watcher stops when every change is merged or abandoned. Its state is kept in `~/.pi/agent/pi-gerrit/watchers/<session>.json`, so it resumes when you resume the session.
 - The status line shows `gerrit: watching N/M open`.

@@ -4,6 +4,9 @@
  *   /gerrit-review [revset]   upload `revset` (default `trunk()..@`) with `jj gerrit upload -r`
  *                             and start watching the uploaded changes for reviews.
  *   /gerrit-review            (no args, while watching) stop the watcher.
+ *   /gerrit-review --dry-run [revset]
+ *                             show what would be uploaded (`jj gerrit upload --dry-run`) and which
+ *                             Gerrit change each commit maps to. Nothing is pushed or watched.
  *
  * While watching, the extension polls Gerrit's REST API. When someone other than you comments
  * or votes, it injects a prompt into this session (once the agent is idle). The prompt asks the
@@ -170,7 +173,11 @@ async function jjConfigGet(cwd: string, key: string): Promise<string | undefined
 	return r.code === 0 ? r.stdout.trim() || undefined : undefined;
 }
 
-async function resolveConfig(cwd: string): Promise<ResolvedConfig> {
+/**
+ * With `requireCredentials: false` (dry runs), missing credentials aren't an error: `user` and
+ * `password` come back empty and the caller skips REST calls.
+ */
+async function resolveConfig(cwd: string, opts: { requireCredentials?: boolean } = {}): Promise<ResolvedConfig> {
 	const s = loadSettings(cwd);
 
 	// Where and how to push lives in jj's config, so `jj gerrit upload` run by hand (or by the agent)
@@ -198,7 +205,7 @@ async function resolveConfig(cwd: string): Promise<ResolvedConfig> {
 	}
 	if (!/^https?:\/\/[^/]+/.test(reviewUrl)) throw new Error(`gerrit.review-url must be an http(s) URL, got "${reviewUrl}".`);
 
-	if (!s.user || !s.httpPassword) {
+	if ((!s.user || !s.httpPassword) && opts.requireCredentials !== false) {
 		const missing = [!s.user && "GERRIT_USER / gerrit.user", !s.httpPassword && "GERRIT_HTTP_PASSWORD / gerrit.httpPassword"]
 			.filter(Boolean)
 			.join(" and ");
@@ -212,8 +219,8 @@ async function resolveConfig(cwd: string): Promise<ResolvedConfig> {
 		reviewUrl,
 		baseUrl: reviewUrl.replace(/\/+$/, ""),
 		project: projectFromRemoteUrl(remotes.get(remote)!),
-		user: s.user,
-		password: s.httpPassword,
+		user: s.user ?? "",
+		password: s.httpPassword ?? "",
 		remote,
 		branch,
 		pollMs: Math.max(5, Number.isFinite(pollSec) && pollSec > 0 ? pollSec : 30) * 1000,
@@ -461,17 +468,29 @@ async function uploadedCommits(cwd: string, revset: string, reviewUrl: string): 
 		});
 }
 
-async function upload(cwd: string, cfg: ResolvedConfig, revset: string): Promise<string> {
+async function upload(cwd: string, revset: string, opts: { dryRun?: boolean } = {}): Promise<string> {
 	// No --remote / -b: jj reads gerrit.default-remote and gerrit.default-remote-branch itself, so this
 	// is exactly the command a person would run (resolveConfig has already checked both are set).
 	const args = ["--no-pager", "--color=never", "gerrit", "upload", "-r", revset];
+	if (opts.dryRun) args.push("--dry-run");
 	// The user's own environment and git config, untouched, except that git and ssh must never
 	// wait on a prompt that nobody can answer inside pi.
 	const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" };
 	const r = await run("jj", args, { cwd, env });
 	const output = `${r.stdout}${r.stderr}`.trim();
-	if (r.code !== 0) throw new Error(`jj gerrit upload -r '${revset}' failed:\n${output}`);
+	if (r.code !== 0) throw new Error(`jj gerrit upload -r '${revset}'${opts.dryRun ? " --dry-run" : ""} failed:\n${output}`);
 	return output;
+}
+
+/**
+ * Split `/gerrit-review` arguments into flags and a revset. `--dry-run` / `-n` may appear anywhere
+ * as a whole word; the rest of the text, untouched apart from trimming, is the revset (revsets can
+ * contain spaces, including inside string literals).
+ */
+export function parseReviewArgs(raw: string): { dryRun: boolean; revset: string } {
+	const flag = /(^|\s)(--dry-run|-n)(?=\s|$)/g;
+	const dryRun = flag.test(raw);
+	return { dryRun, revset: raw.replace(flag, "$1").trim() };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -658,12 +677,57 @@ export default function piGerrit(pi: ExtensionAPI) {
 		void poll();
 	};
 
+	/**
+	 * `jj gerrit upload --dry-run` plus, for each commit it would push, the Gerrit change it maps to.
+	 * Looking changes up needs credentials; without them the preview still shows jj's output and
+	 * the Change-Ids. Uses its own config/client so a running watcher's state is never touched.
+	 */
+	const previewUpload = async (cwd: string, revset: string): Promise<string> => {
+		const pcfg = await resolveConfig(cwd, { requireCredentials: false });
+		const output = await upload(cwd, revset, { dryRun: true });
+		const commits = await uploadedCommits(cwd, revset, pcfg.reviewUrl);
+		const client = pcfg.user && pcfg.password ? new Gerrit(pcfg) : undefined;
+		const lines: string[] = [];
+		let lookupError: string | undefined;
+		for (const cm of commits) {
+			const head = `  ${cm.jjChangeId.slice(0, 12)} ${cm.subject || "(no description)"}`;
+			if (!cm.changeId) {
+				lines.push(`${head}\n      no Gerrit change id (has a Link/Change-Id trailer that doesn't match gerrit.review-url)`);
+				continue;
+			}
+			let where = "";
+			if (client && !lookupError) {
+				try {
+					const found = await client.findChange(cm.changeId);
+					where = found
+						? ` → updates ${found._number} (${found.status.toLowerCase()}) ${client.changeUrl(found._number)}`
+						: " → new change";
+				} catch (e) {
+					lookupError = e instanceof Error ? e.message.split("\n")[0] : String(e);
+				}
+			}
+			lines.push(`${head}\n      ${cm.changeId}${where}`);
+		}
+		const notes: string[] = [];
+		if (!client) notes.push("Gerrit credentials not set, so existing changes weren't looked up.");
+		if (lookupError) notes.push(`Gerrit lookup failed: ${lookupError}`);
+		return [
+			`Dry run of \`jj gerrit upload -r '${revset}'\` (nothing pushed):`,
+			"",
+			output || "(no output)",
+			"",
+			`${commits.length} commit(s) → ${pcfg.remote} / ${pcfg.branch}:`,
+			...lines,
+			...(notes.length ? ["", ...notes] : []),
+		].join("\n");
+	};
+
 	/** Upload `revset`, then add the uploaded changes to the watch set. */
 	const uploadAndTrack = async (
 		cwd: string,
 		revset: string,
 	): Promise<{ output: string; tracked: WatchedChange[]; untracked: string[] }> => {
-		const output = await upload(cwd, cfg!, revset);
+		const output = await upload(cwd, revset);
 		const commits = await uploadedCommits(cwd, revset, cfg!.reviewUrl);
 		const tracked: WatchedChange[] = [];
 		// Commits we can't match to a Gerrit change: no usable Change-Id/Link trailer, or one Gerrit
@@ -732,10 +796,22 @@ export default function piGerrit(pi: ExtensionAPI) {
 	// ---- command ---------------------------------------------------------------------------
 
 	pi.registerCommand("gerrit-review", {
-		description: "Upload a jj revset to Gerrit and watch it for reviews (no args while watching: stop)",
+		description:
+			"Upload a jj revset to Gerrit and watch it for reviews (--dry-run: preview only; no args while watching: stop)",
 		handler: async (args, c) => {
 			ctx = c;
-			const revsetArg = args.trim();
+			const { dryRun, revset: revsetArg } = parseReviewArgs(args);
+			if (dryRun) {
+				// Preview never starts, stops or changes the watcher. With no revset it previews what a
+				// re-upload would push: the watched revset if there is one, else the default.
+				const revset = revsetArg || state?.revset || "trunk()..@";
+				try {
+					c.ui.notify(await previewUpload(c.cwd, revset), "info");
+				} catch (e) {
+					c.ui.notify(e instanceof Error ? e.message : String(e), "error");
+				}
+				return;
+			}
 			if (state && !revsetArg) return stopWatcher("cancelled");
 
 			const revset = revsetArg || "trunk()..@";
@@ -806,7 +882,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 				text = `${output}\n\nTracked changes: ${tracked.map((t) => t.number).join(", ")}`;
 				if (untracked.length) text += `\nNot matched to a Gerrit change:\n${untracked.join("\n")}`;
 			} else {
-				text = await upload(c.cwd, cfg, revset);
+				text = await upload(c.cwd, revset);
 			}
 			return { content: [{ type: "text", text }], details: undefined };
 		},
