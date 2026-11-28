@@ -1,7 +1,0 @@
-gerrit-sshsig-v1
-agent
-GET
-/a/accounts/self?o=DETAILED_LABELS
-1700000000
-0123456789abcdef0123456789abcdef
-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
