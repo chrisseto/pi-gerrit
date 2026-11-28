@@ -1,6 +1,6 @@
 # pi-gerrit
 
-Single-file pi extension (`pi-gerrit.ts`) for doing code review with jj and Gerrit.
+A pi package for doing code review with jj and Gerrit.
 
 - `/gerrit-review [revset]` runs `jj gerrit upload -r <revset>` (default `trunk()..@`), then watches the uploaded changes.
 - `/gerrit-review` with no arguments while a watcher is running stops it.
@@ -12,8 +12,32 @@ Single-file pi extension (`pi-gerrit.ts`) for doing code review with jj and Gerr
 ## Install
 
 ```sh
-ln -s $PWD/pi-gerrit.ts ~/.pi/agent/extensions/pi-gerrit.ts   # or: pi --extension ./pi-gerrit.ts
+pi install /path/to/pi-gerrit          # local checkout (loaded in place, edits apply on /reload)
+pi install git:<host>/<repo>           # or from git
+pi -e /path/to/pi-gerrit               # try it for one session without installing
 ```
+
+The package has no runtime dependencies. It only imports pi's host-provided packages (`@earendil-works/pi-coding-agent`, `typebox`), which are declared as peers.
+
+## Develop
+
+```sh
+pnpm install
+pnpm check        # tsc --noEmit + vitest
+```
+
+Layout:
+
+| file | |
+|---|---|
+| `src/index.ts` | extension entry: command, tools, watcher, lifecycle |
+| `src/config.ts` | jj + pi settings, env capture |
+| `src/jj.ts` | `jj gerrit upload`, trailer → Change-Id mapping |
+| `src/gerrit.ts` | REST client and types |
+| `src/threads.ts` | comment threading |
+| `src/prompt.ts` | review prompt injected into the session |
+| `src/state.ts` | watcher state on disk |
+| `src/args.ts` | `/gerrit-review` argument parsing |
 
 ## Config
 

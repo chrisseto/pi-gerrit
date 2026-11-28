@@ -1,0 +1,40 @@
+{
+  "name": "pi-gerrit",
+  "version": "0.1.0",
+  "description": "Pi extension for code review with jj and Gerrit: upload a stack, watch for reviews, and let the agent address them.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Chris Seto <chris@seto.xyz>",
+  "keywords": [
+    "pi-package",
+    "gerrit",
+    "jj",
+    "jujutsu",
+    "code-review"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "pnpm typecheck && pnpm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "~1.4.0",
+    "@types/node": "^22.0.0",
+    "typebox": "^1.1.0",
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}
