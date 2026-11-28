@@ -16,16 +16,28 @@ ln -s $PWD/pi-gerrit.ts ~/.pi/agent/extensions/pi-gerrit.ts   # or: pi --extensi
 
 ## Config
 
+### jj (required)
+
+Where and how to push is jj's config, so `jj gerrit upload` run by hand does exactly what the extension does. `/gerrit-review` and `gerrit_upload` refuse to run until all three keys are set:
+
+```sh
+jj config set --repo gerrit.default-remote gerrit
+jj config set --repo gerrit.default-remote-branch master
+jj config set --repo gerrit.review-url http://gerrit.example.com/
+```
+
+- `gerrit.review-url` makes `jj gerrit upload` add `Link: <review-url>/id/I<id>` trailers instead of `Change-Id`. The extension also uses it as the REST base URL.
+- It must match Gerrit's canonical web URL (`gerrit.canonicalWebUrl` on the server). Gerrit only reads a `Link` trailer that starts with `<canonicalWebUrl>id/`. If they differ, Gerrit makes a new change on every upload, and the extension lists those commits as "not watched".
+- The Gerrit project comes from the remote's URL.
+
+### pi
+
 Precedence: environment variable, then `.pi/settings.json` in the project, then `~/.pi/agent/settings.json` (both under the `"gerrit"` key).
 
 | env | settings | default |
 |---|---|---|
-| `GERRIT_URL` | `gerrit.url` | taken from the jj remote URL |
-| `GERRIT_PROJECT` | `gerrit.project` | taken from the jj remote URL |
 | `GERRIT_USER` | `gerrit.user` | required |
 | `GERRIT_HTTP_PASSWORD` | `gerrit.httpPassword` | required (Gerrit, Settings, HTTP Credentials) |
-| `GERRIT_REMOTE` | `gerrit.remote` | jj `gerrit.default-remote`, then `gerrit`, then `origin` |
-| `GERRIT_BRANCH` | `gerrit.branch` | jj `gerrit.default-remote-branch` |
 | `GERRIT_POLL_INTERVAL` | `gerrit.pollInterval` | `30` (seconds) |
 
 ### Isolation

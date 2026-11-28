@@ -10,15 +10,18 @@
  * agent to fix the code with `jj new` + `jj squash --into`, re-upload, and reply to or resolve
  * the threads. When every watched change is MERGED or ABANDONED, the watcher stops.
  *
- * Configuration (env vars win over project `.pi/settings.json`, which wins over
+ * Where and how to push comes from jj's own config, and all three keys are required:
+ *
+ *   gerrit.default-remote         the jj remote to push to
+ *   gerrit.default-remote-branch  the branch changes are for
+ *   gerrit.review-url             Gerrit's web URL. jj then writes `Link: <review-url>/id/I...` trailers
+ *                                 instead of `Change-Id`, and this extension uses it for REST calls.
+ *
+ * pi-side settings (env vars win over project `.pi/settings.json`, which wins over
  * `~/.pi/agent/settings.json` under the `"gerrit"` key):
  *
- *   GERRIT_URL            gerrit.url           Gerrit base URL (default: taken from the jj remote URL)
- *   GERRIT_PROJECT        gerrit.project       Gerrit project (default: taken from the jj remote URL)
  *   GERRIT_USER           gerrit.user          HTTP username
  *   GERRIT_HTTP_PASSWORD  gerrit.httpPassword  HTTP password / token (Settings > HTTP Credentials)
- *   GERRIT_REMOTE         gerrit.remote        jj remote (default: jj's gerrit.default-remote, then origin, then the only remote)
- *   GERRIT_BRANCH         gerrit.branch        target branch (default: jj's gerrit.default-remote-branch)
  *   GERRIT_POLL_INTERVAL  gerrit.pollInterval  poll interval in seconds (default 30)
  *
  * The GERRIT_* env vars are removed from `process.env` when the extension loads, so neither they nor the
@@ -41,22 +44,20 @@ import { Type } from "typebox";
 // ---------------------------------------------------------------------------------------------
 
 interface GerritSettings {
-	url?: string;
-	project?: string;
 	user?: string;
 	httpPassword?: string;
-	remote?: string;
-	branch?: string;
 	pollInterval?: number;
 }
 
 interface ResolvedConfig {
-	baseUrl: string; // no trailing slash, no /a
+	/** jj's gerrit.review-url, exactly as configured: the prefix of every `Link:` trailer. */
+	reviewUrl: string;
+	baseUrl: string; // reviewUrl without the trailing slash, for REST calls
 	project?: string;
 	user: string;
 	password: string;
 	remote: string;
-	branch?: string;
+	branch: string;
 	pollMs: number;
 }
 
@@ -82,15 +83,7 @@ function readSettingsFile(path: string): GerritSettings {
  * child process (the agent's bash tool, jj, git, ...). Kept on globalThis so a `/reload`
  * (which loads the module again after the vars are gone) still sees them.
  */
-const ENV_KEYS = [
-	"GERRIT_URL",
-	"GERRIT_PROJECT",
-	"GERRIT_USER",
-	"GERRIT_HTTP_PASSWORD",
-	"GERRIT_REMOTE",
-	"GERRIT_BRANCH",
-	"GERRIT_POLL_INTERVAL",
-] as const;
+const ENV_KEYS = ["GERRIT_USER", "GERRIT_HTTP_PASSWORD", "GERRIT_POLL_INTERVAL"] as const;
 type GerritEnv = Partial<Record<(typeof ENV_KEYS)[number], string>>;
 const ENV_STASH = Symbol.for("pi-gerrit.env");
 
@@ -109,12 +102,8 @@ function loadSettings(cwd: string): GerritSettings {
 	const project = readSettingsFile(join(cwd, ".pi", "settings.json"));
 	const env = ENV;
 	const envSettings: GerritSettings = {
-		url: env.GERRIT_URL,
-		project: env.GERRIT_PROJECT,
 		user: env.GERRIT_USER,
 		httpPassword: env.GERRIT_HTTP_PASSWORD,
-		remote: env.GERRIT_REMOTE,
-		branch: env.GERRIT_BRANCH,
 		pollInterval: env.GERRIT_POLL_INTERVAL ? Number(env.GERRIT_POLL_INTERVAL) : undefined,
 	};
 	const merged: GerritSettings = { ...global };
@@ -124,8 +113,11 @@ function loadSettings(cwd: string): GerritSettings {
 	return merged;
 }
 
-/** Split a Gerrit git URL into REST base URL + project. `/a/` (authenticated) prefixes are stripped. */
-export function parseRemoteUrl(raw: string): { baseUrl: string; project: string } | undefined {
+/**
+ * The Gerrit project from a git remote URL (`ssh://u@host:29418/proj`, `https://host/a/proj.git`).
+ * It's only used to narrow queries and build links, so undefined is fine.
+ */
+export function projectFromRemoteUrl(raw: string): string | undefined {
 	let url: URL;
 	try {
 		url = new URL(raw);
@@ -134,12 +126,10 @@ export function parseRemoteUrl(raw: string): { baseUrl: string; project: string 
 	}
 	let path = url.pathname.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/, "");
 	if (path.startsWith("a/")) path = path.slice(2);
-	if (!path) return undefined;
-	const scheme = url.protocol === "http:" ? "http:" : "https:";
-	// For ssh:// remotes, guess HTTPS on the same host (port 29418 is SSH-only).
-	const host = url.protocol.startsWith("http") ? url.host : url.hostname;
-	return { baseUrl: `${scheme}//${host}`, project: decodeURIComponent(path) };
+	return path ? decodeURIComponent(path) : undefined;
 }
+
+const REQUIRED_JJ_KEYS = ["gerrit.default-remote", "gerrit.default-remote-branch", "gerrit.review-url"] as const;
 
 // ---------------------------------------------------------------------------------------------
 // Process helpers
@@ -169,6 +159,12 @@ async function jj(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise
 	return r.stdout;
 }
 
+const JJ_KEY_EXAMPLES: Record<(typeof REQUIRED_JJ_KEYS)[number], string> = {
+	"gerrit.default-remote": "gerrit",
+	"gerrit.default-remote-branch": "main",
+	"gerrit.review-url": "https://gerrit.example.com/",
+};
+
 async function jjConfigGet(cwd: string, key: string): Promise<string | undefined> {
 	const r = await run("jj", ["--no-pager", "config", "get", key], { cwd });
 	return r.code === 0 ? r.stdout.trim() || undefined : undefined;
@@ -176,23 +172,32 @@ async function jjConfigGet(cwd: string, key: string): Promise<string | undefined
 
 async function resolveConfig(cwd: string): Promise<ResolvedConfig> {
 	const s = loadSettings(cwd);
+
+	// Where and how to push lives in jj's config, so `jj gerrit upload` run by hand (or by the agent)
+	// does exactly what the extension does. No guessing: all three keys must be set.
+	const jjCfg: Record<string, string | undefined> = {};
+	for (const key of REQUIRED_JJ_KEYS) jjCfg[key] = await jjConfigGet(cwd, key);
+	const missingJj = REQUIRED_JJ_KEYS.filter((k) => !jjCfg[k]);
+	if (missingJj.length) {
+		throw new Error(
+			`jj config missing: ${missingJj.join(", ")}. Set them for this repo, e.g.\n` +
+				missingJj.map((k) => `  jj config set --repo ${k} ${JJ_KEY_EXAMPLES[k]}`).join("\n"),
+		);
+	}
+	const remote = jjCfg["gerrit.default-remote"]!;
+	const branch = jjCfg["gerrit.default-remote-branch"]!;
+	const reviewUrl = jjCfg["gerrit.review-url"]!;
+
 	const remotes = new Map<string, string>();
 	for (const line of (await jj(cwd, ["git", "remote", "list"])).split("\n")) {
 		const m = line.trim().match(/^(\S+)\s+(\S+)/);
 		if (m) remotes.set(m[1], m[2]);
 	}
-	// Remote: GERRIT_REMOTE / gerrit.remote, then jj's gerrit.default-remote, then "origin",
-	// then the only remote if there is exactly one. Anything else is an error.
-	// jj's setting is often user-global, so it is skipped when this repo has no such remote.
-	const names = [...remotes.keys()].join(", ") || "none";
-	if (s.remote && !remotes.has(s.remote)) throw new Error(`GERRIT_REMOTE / gerrit.remote is "${s.remote}", but jj has no such remote (found: ${names}).`);
-	const jjDefault = await jjConfigGet(cwd, "gerrit.default-remote");
-	const remote = [s.remote, jjDefault, "origin", remotes.size === 1 ? [...remotes.keys()][0] : undefined].find((r) => r && remotes.has(r));
-	if (!remote) throw new Error(`Could not pick a jj git remote (found: ${names}). Set GERRIT_REMOTE / gerrit.remote or jj's gerrit.default-remote.`);
+	if (!remotes.has(remote)) {
+		throw new Error(`gerrit.default-remote is "${remote}", but this repo has no such remote (found: ${[...remotes.keys()].join(", ") || "none"}).`);
+	}
+	if (!/^https?:\/\/[^/]+/.test(reviewUrl)) throw new Error(`gerrit.review-url must be an http(s) URL, got "${reviewUrl}".`);
 
-	const parsed = parseRemoteUrl(remotes.get(remote)!);
-	const baseUrl = (s.url ?? parsed?.baseUrl)?.replace(/\/+$/, "").replace(/\/a$/, "");
-	if (!baseUrl) throw new Error(`Could not work out the Gerrit URL from remote "${remote}". Set GERRIT_URL / gerrit.url.`);
 	if (!s.user || !s.httpPassword) {
 		const missing = [!s.user && "GERRIT_USER / gerrit.user", !s.httpPassword && "GERRIT_HTTP_PASSWORD / gerrit.httpPassword"]
 			.filter(Boolean)
@@ -204,12 +209,13 @@ async function resolveConfig(cwd: string): Promise<ResolvedConfig> {
 	}
 	const pollSec = Number(s.pollInterval);
 	return {
-		baseUrl,
-		project: s.project ?? parsed?.project,
+		reviewUrl,
+		baseUrl: reviewUrl.replace(/\/+$/, ""),
+		project: projectFromRemoteUrl(remotes.get(remote)!),
 		user: s.user,
 		password: s.httpPassword,
 		remote,
-		branch: s.branch,
+		branch,
 		pollMs: Math.max(5, Number.isFinite(pollSec) && pollSec > 0 ? pollSec : 30) * 1000,
 	};
 }
@@ -277,7 +283,7 @@ class Gerrit {
 			},
 			body: body !== undefined ? JSON.stringify(body) : undefined,
 		}).catch((e: any) => {
-			throw new Error(`Gerrit ${method} ${url}: ${e?.cause?.message ?? e?.message ?? e} (set GERRIT_URL if the URL is wrong)`);
+			throw new Error(`Gerrit ${method} ${url}: ${e?.cause?.message ?? e?.message ?? e} (check jj's gerrit.review-url)`);
 		});
 		const text = await res.text();
 		if (!res.ok) throw new Error(`Gerrit ${method} ${path}: HTTP ${res.status} ${text.slice(0, 500)}`);
@@ -290,12 +296,11 @@ class Gerrit {
 	}
 
 	async findChange(changeId: string): Promise<ChangeInfo | undefined> {
-		const q = [`change:${changeId}`];
+		const q = [`change:${changeId}`, `branch:${this.cfg.branch}`];
 		if (this.cfg.project) q.push(`project:${this.cfg.project}`);
 		const found = await this.request<ChangeInfo[]>("GET", `changes/?q=${encodeURIComponent(q.join(" "))}`);
 		// The same Change-Id may exist on several branches; prefer the configured branch, then an open one.
 		return (
-			found.find((c) => this.cfg.branch && c.branch === this.cfg.branch) ??
 			found.find((c) => c.status === "NEW") ??
 			found[0]
 		);
@@ -408,29 +413,58 @@ function deleteState(sessionId: string): void {
 // jj helpers
 // ---------------------------------------------------------------------------------------------
 
-const CHANGE_ID_TEMPLATE =
-	'change_id ++ "\\t" ++ if(trailers.contains_key("Change-Id"), ' +
-	'trailers.filter(|t| t.key() == "Change-Id").map(|t| t.value()).join(","), ' +
-	'stringify(format_gerrit_change_id_trailer(self)).trim()) ++ "\\t" ++ ' +
+// Per commit: jj change id, Change-Id trailer values, Link trailer values, the id jj would
+// generate, and the subject. Tab-separated; multiple trailer values are joined with spaces.
+const TRAILER_TEMPLATE =
+	'change_id ++ "\\t" ++ ' +
+	'trailers.filter(|t| t.key() == "Change-Id").map(|t| t.value()).join(" ") ++ "\\t" ++ ' +
+	'trailers.filter(|t| t.key() == "Link").map(|t| t.value()).join(" ") ++ "\\t" ++ ' +
+	'stringify(format_gerrit_change_id_trailer(self)).trim() ++ "\\t" ++ ' +
 	'description.first_line() ++ "\\n"';
 
+const CHANGE_ID_RE = /^I[0-9a-f]{40}$/;
+
+/**
+ * The Change-Id Gerrit will see for one commit, following `jj gerrit upload`'s rules:
+ * an existing `Change-Id` trailer wins; otherwise a `Link: <review-url>/id/I...` trailer
+ * (Gerrit accepts these when the URL matches its canonical web URL); otherwise, if the commit has
+ * neither, jj adds a `Link` trailer made from the jj change id. A commit with only some *other*
+ * Link trailer gets nothing from jj, so Gerrit can't track it; that returns undefined.
+ */
+export function gerritChangeId(changeIds: string, links: string, generated: string, reviewUrl: string): string | undefined {
+	const explicit = changeIds.split(" ").find((v) => CHANGE_ID_RE.test(v));
+	if (explicit) return explicit;
+	const prefix = `${reviewUrl.replace(/\/+$/, "")}/id/`;
+	for (const link of links.split(" ")) {
+		if (link.startsWith(prefix) && CHANGE_ID_RE.test(link.slice(prefix.length))) return link.slice(prefix.length);
+	}
+	if (changeIds || links) return undefined;
+	const id = generated.replace(/^Change-Id:\s*/, "").trim();
+	return CHANGE_ID_RE.test(id) ? id : undefined;
+}
+
+interface UploadedCommit {
+	jjChangeId: string;
+	changeId?: string;
+	subject: string;
+}
+
 /** The commits `jj gerrit upload -r <revset>` uploads: the revset plus its mutable ancestors. */
-async function uploadedCommits(cwd: string, revset: string): Promise<{ jjChangeId: string; changeId: string; subject: string }[]> {
-	const out = await jj(cwd, ["log", "--no-graph", "-r", `mutable() & ::(${revset})`, "-T", CHANGE_ID_TEMPLATE]);
+async function uploadedCommits(cwd: string, revset: string, reviewUrl: string): Promise<UploadedCommit[]> {
+	const out = await jj(cwd, ["log", "--no-graph", "-r", `mutable() & ::(${revset})`, "-T", TRAILER_TEMPLATE]);
 	return out
 		.split("\n")
 		.filter(Boolean)
 		.map((line) => {
-			const [jjChangeId, changeId, subject] = line.split("\t");
-			const id = changeId.split(",")[0].replace(/^Change-Id:\s*/, "").trim();
-			return { jjChangeId, changeId: id, subject: subject ?? "" };
-		})
-		.filter((c) => /^I[0-9a-f]{40}$/.test(c.changeId));
+			const [jjChangeId, changeIds = "", links = "", generated = "", subject = ""] = line.split("\t");
+			return { jjChangeId, changeId: gerritChangeId(changeIds, links, generated, reviewUrl), subject };
+		});
 }
 
 async function upload(cwd: string, cfg: ResolvedConfig, revset: string): Promise<string> {
-	const args = ["--no-pager", "--color=never", "gerrit", "upload", "-r", revset, "--remote", cfg.remote];
-	if (cfg.branch) args.push("-b", cfg.branch);
+	// No --remote / -b: jj reads gerrit.default-remote and gerrit.default-remote-branch itself, so this
+	// is exactly the command a person would run (resolveConfig has already checked both are set).
+	const args = ["--no-pager", "--color=never", "gerrit", "upload", "-r", revset];
 	// The user's own environment and git config, untouched, except that git and ssh must never
 	// wait on a prompt that nobody can answer inside pi.
 	const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" };
@@ -625,13 +659,22 @@ export default function piGerrit(pi: ExtensionAPI) {
 	};
 
 	/** Upload `revset`, then add the uploaded changes to the watch set. */
-	const uploadAndTrack = async (cwd: string, revset: string): Promise<{ output: string; tracked: WatchedChange[] }> => {
+	const uploadAndTrack = async (
+		cwd: string,
+		revset: string,
+	): Promise<{ output: string; tracked: WatchedChange[]; untracked: string[] }> => {
 		const output = await upload(cwd, cfg!, revset);
-		const commits = await uploadedCommits(cwd, revset);
+		const commits = await uploadedCommits(cwd, revset, cfg!.reviewUrl);
 		const tracked: WatchedChange[] = [];
+		// Commits we can't match to a Gerrit change: no usable Change-Id/Link trailer, or one Gerrit
+		// didn't read (gerrit.review-url doesn't match the server's canonical web URL).
+		const untracked: string[] = [];
 		for (const c of commits) {
-			const found = await gerrit!.findChange(c.changeId);
-			if (!found) continue;
+			const found = c.changeId ? await gerrit!.findChange(c.changeId) : undefined;
+			if (!c.changeId || !found) {
+				untracked.push(`${c.jjChangeId.slice(0, 12)} ${c.subject}${c.changeId ? ` (${c.changeId} not found on Gerrit)` : " (no Gerrit change id)"}`);
+				continue;
+			}
 			const existing = state!.changes[String(found._number)];
 			// New changes: messages from before we started watching don't trigger anything
 			// (unresolved threads that predate them still do).
@@ -650,7 +693,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 			tracked.push(wc);
 		}
 		saveState(state!);
-		return { output, tracked };
+		return { output, tracked, untracked };
 	};
 
 	// ---- lifecycle -------------------------------------------------------------------------
@@ -714,16 +757,21 @@ export default function piGerrit(pi: ExtensionAPI) {
 					state.revset = revset;
 				}
 				setStatus(`gerrit: uploading ${revset}…`);
-				const { output, tracked } = await uploadAndTrack(c.cwd, revset);
+				const { output, tracked, untracked } = await uploadAndTrack(c.cwd, revset);
+				const untrackedNote = untracked.length
+					? `\n\nNot watched (can't match to a Gerrit change; check gerrit.review-url matches Gerrit's canonical web URL):\n` +
+						untracked.map((u) => `  ${u}`).join("\n")
+					: "";
 				if (!Object.keys(state.changes).length) {
 					stopWatcher("no changes were found on Gerrit after the upload");
-					c.ui.notify(output || "Nothing uploaded.", "warning");
+					c.ui.notify((output || "Nothing uploaded.") + untrackedNote, "warning");
 					return;
 				}
 				c.ui.notify(
 					`${output}\n\nWatching ${tracked.length} change(s):\n` +
-						tracked.map((t) => `  ${t.number} ${t.subject}  ${gerrit!.changeUrl(t.number)}`).join("\n"),
-					"info",
+						tracked.map((t) => `  ${t.number} ${t.subject}  ${gerrit!.changeUrl(t.number)}`).join("\n") +
+						untrackedNote,
+					untracked.length ? "warning" : "info",
 				);
 				startTimer();
 			} catch (e) {
@@ -754,8 +802,9 @@ export default function piGerrit(pi: ExtensionAPI) {
 			const revset = params.revset || state?.revset || "trunk()..@";
 			let text: string;
 			if (state) {
-				const { output, tracked } = await uploadAndTrack(state.cwd, revset);
+				const { output, tracked, untracked } = await uploadAndTrack(state.cwd, revset);
 				text = `${output}\n\nTracked changes: ${tracked.map((t) => t.number).join(", ")}`;
+				if (untracked.length) text += `\nNot matched to a Gerrit change:\n${untracked.join("\n")}`;
 			} else {
 				text = await upload(c.cwd, cfg, revset);
 			}
