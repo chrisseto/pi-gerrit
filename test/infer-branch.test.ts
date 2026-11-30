@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { run } from "../src/exec.ts";
+import { loadCompletionData } from "../src/complete.ts";
 import { inferBranch, landedImmutableConfig, upload, uploadedCommits } from "../src/jj.ts";
 
 const env = { ...process.env, JJ_CONFIG: "/dev/null", JJ_USER: "t", JJ_EMAIL: "t@t" };
@@ -65,6 +66,14 @@ describe("inferBranch (jj integration)", () => {
 	it("errors when no ancestor has a tracked bookmark on that remote", async () => {
 		await expect(inferBranch(work, "@", "nope")).rejects.toThrow(/no ancestor/);
 		expect(await infer(work, "@", "nope", "master")).toBe("master");
+	});
+	it("lists remote branches and local bookmarks for completion", async () => {
+		const data = await loadCompletionData(work, "gerrit");
+		expect(data.branches).toEqual([
+			{ name: "main", tracked: true },
+			{ name: "release", tracked: true },
+		]);
+		expect(data.bookmarks).toEqual(["local-only", "main", "release"]);
 	});
 
 	describe("upload to a non-trunk branch", () => {

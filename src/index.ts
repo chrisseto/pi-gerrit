@@ -24,6 +24,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { parseReviewArgs } from "./args.ts";
+import { completeReviewArgs, loadCompletionData } from "./complete.ts";
 import { captureEnv, type ResolvedConfig, resolveConfig } from "./config.ts";
 import { Gerrit } from "./gerrit.ts";
 import { type BranchChoice, inferBranch, upload, uploadedCommits } from "./jj.ts";
@@ -283,6 +284,11 @@ export default function piGerrit(pi: ExtensionAPI) {
 	pi.registerCommand("gerrit-review", {
 		description:
 			"Upload a jj revset to Gerrit and watch it for reviews (--dry-run: preview only; -b/--branch: target branch instead of inferring it; no args while watching: stop)",
+		getArgumentCompletions: async (prefix) => {
+			const cwd = state?.cwd ?? ctx?.cwd ?? process.cwd();
+			const data = await loadCompletionData(cwd, cfg?.remote);
+			return completeReviewArgs(prefix, { ...data, watchedRevset: state?.revset });
+		},
 		handler: async (args, c) => {
 			ctx = c;
 			let parsed: ReturnType<typeof parseReviewArgs>;
