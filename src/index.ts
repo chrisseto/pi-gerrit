@@ -1,12 +1,17 @@
 /**
  * pi-gerrit: code review with jj + Gerrit.
  *
- *   /gerrit-review [revset]   upload `revset` (default `trunk()..@`) with `jj gerrit upload -r`
- *                             and start watching the uploaded changes for reviews.
+ *   /gerrit-review [-b <branch>] [revset]
+ *                             upload `revset` (default `trunk()..@`) with `jj gerrit upload -r`
+ *                             and start watching the uploaded changes for reviews. The target
+ *                             branch is `-b`/`--branch` if given (kept for re-uploads), else the
+ *                             closest ancestor bookmark tracked on the Gerrit remote.
+ *   /gerrit-review -b <branch>
+ *                             (while watching) re-upload the watched revset to another branch.
  *   /gerrit-review            (no args, while watching) stop the watcher.
- *   /gerrit-review --dry-run [revset]
- *                             show what would be uploaded and which Gerrit change each commit maps
- *                             to. Nothing is pushed or watched.
+ *   /gerrit-review --dry-run [-b <branch>] [revset]
+ *                             show what would be uploaded, to which branch (and why), and which
+ *                             Gerrit change each commit maps to. Nothing is pushed or watched.
  *
  * While watching, the extension polls Gerrit's REST API. When someone other than you comments
  * or votes, it injects a prompt into this session (once the agent is idle). The prompt asks the
@@ -21,7 +26,7 @@ import { Type } from "typebox";
 import { parseReviewArgs } from "./args.ts";
 import { captureEnv, type ResolvedConfig, resolveConfig } from "./config.ts";
 import { Gerrit } from "./gerrit.ts";
-import { upload, uploadedCommits } from "./jj.ts";
+import { type BranchChoice, inferBranch, upload, uploadedCommits } from "./jj.ts";
 import { type Activity, buildPrompt } from "./prompt.ts";
 import { deleteState, loadState, saveState, type WatchedChange, type WatchState } from "./state.ts";
 import { buildThreads } from "./threads.ts";
@@ -148,14 +153,20 @@ export default function piGerrit(pi: ExtensionAPI) {
 		void poll();
 	};
 
+	/** The upload's target branch: `override` if given, else inferred from jj (see inferBranch). */
+	const chooseBranch = async (cwd: string, revset: string, c: ResolvedConfig, override?: BranchChoice): Promise<BranchChoice> =>
+		override ?? (await inferBranch(cwd, revset, c.remote, c.defaultBranch));
+
 	/**
 	 * `jj gerrit upload --dry-run` plus, for each commit it would push, the Gerrit change it maps to.
 	 * Looking changes up needs credentials; without them the preview still shows jj's output and
 	 * the Change-Ids. Uses its own config/client so a running watcher's state is never touched.
 	 */
-	const previewUpload = async (cwd: string, revset: string): Promise<string> => {
+	const previewUpload = async (cwd: string, revset: string, override?: BranchChoice): Promise<string> => {
 		const pcfg = await resolveConfig(cwd, { requireCredentials: false });
-		const output = await upload(cwd, revset, { dryRun: true });
+		const choice = await chooseBranch(cwd, revset, pcfg, override);
+		const branch = choice.branch;
+		const output = await upload(cwd, revset, branch, { dryRun: true });
 		const commits = await uploadedCommits(cwd, revset, pcfg.reviewUrl);
 		const client = pcfg.user && pcfg.password ? new Gerrit(pcfg) : undefined;
 		const lines: string[] = [];
@@ -169,7 +180,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 			let where = "";
 			if (client && !lookupError) {
 				try {
-					const found = await client.findChange(cm.changeId);
+					const found = await client.findChange(cm.changeId, branch);
 					where = found
 						? ` → updates ${found._number} (${found.status.toLowerCase()}) ${client.changeUrl(found._number)}`
 						: " → new change";
@@ -183,11 +194,11 @@ export default function piGerrit(pi: ExtensionAPI) {
 		if (!client) notes.push("Gerrit credentials not set, so existing changes weren't looked up.");
 		if (lookupError) notes.push(`Gerrit lookup failed: ${lookupError}`);
 		return [
-			`Dry run of \`jj gerrit upload -r '${revset}'\` (nothing pushed):`,
+			`Dry run of \`jj gerrit upload -r '${revset}' -b ${branch}\` (nothing pushed):`,
 			"",
 			output || "(no output)",
 			"",
-			`${commits.length} commit(s) → ${pcfg.remote} / ${pcfg.branch}:`,
+			`${commits.length} commit(s) → ${pcfg.remote} / ${branch} (${choice.source}):`,
 			...lines,
 			...(notes.length ? ["", ...notes] : []),
 		].join("\n");
@@ -197,15 +208,18 @@ export default function piGerrit(pi: ExtensionAPI) {
 	const uploadAndTrack = async (
 		cwd: string,
 		revset: string,
-	): Promise<{ output: string; tracked: WatchedChange[]; untracked: string[] }> => {
-		const output = await upload(cwd, revset);
+		override?: BranchChoice,
+	): Promise<{ output: string; branch: BranchChoice; tracked: WatchedChange[]; untracked: string[] }> => {
+		const choice = await chooseBranch(cwd, revset, cfg!, override);
+		const branch = choice.branch;
+		const output = await upload(cwd, revset, branch);
 		const commits = await uploadedCommits(cwd, revset, cfg!.reviewUrl);
 		const tracked: WatchedChange[] = [];
 		// Commits we can't match to a Gerrit change: no usable Change-Id/Link trailer, or one Gerrit
 		// didn't read (gerrit.review-url doesn't match the server's canonical web URL).
 		const untracked: string[] = [];
 		for (const c of commits) {
-			const found = c.changeId ? await gerrit!.findChange(c.changeId) : undefined;
+			const found = c.changeId ? await gerrit!.findChange(c.changeId, branch) : undefined;
 			if (!c.changeId || !found) {
 				untracked.push(`${c.jjChangeId.slice(0, 12)} ${c.subject}${c.changeId ? ` (${c.changeId} not found on Gerrit)` : " (no Gerrit change id)"}`);
 				continue;
@@ -228,7 +242,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 			tracked.push(wc);
 		}
 		saveState(state!);
-		return { output, tracked, untracked };
+		return { output, branch: choice, tracked, untracked };
 	};
 
 	// ---- lifecycle -------------------------------------------------------------------------
@@ -268,24 +282,37 @@ export default function piGerrit(pi: ExtensionAPI) {
 
 	pi.registerCommand("gerrit-review", {
 		description:
-			"Upload a jj revset to Gerrit and watch it for reviews (--dry-run: preview only; no args while watching: stop)",
+			"Upload a jj revset to Gerrit and watch it for reviews (--dry-run: preview only; -b/--branch: target branch instead of inferring it; no args while watching: stop)",
 		handler: async (args, c) => {
 			ctx = c;
-			const { dryRun, revset: revsetArg } = parseReviewArgs(args);
+			let parsed: ReturnType<typeof parseReviewArgs>;
+			try {
+				parsed = parseReviewArgs(args);
+			} catch (e) {
+				c.ui.notify(e instanceof Error ? e.message : String(e), "error");
+				return;
+			}
+			const { dryRun, branch: branchArg, revset: revsetArg } = parsed;
+			const flagOverride: BranchChoice | undefined = branchArg ? { branch: branchArg, source: "set with --branch" } : undefined;
+			const savedOverride: BranchChoice | undefined = state?.branch
+				? { branch: state.branch, source: "set with --branch for this watcher" }
+				: undefined;
 			if (dryRun) {
 				// Preview never starts, stops or changes the watcher. With no revset it previews what a
-				// re-upload would push: the watched revset if there is one, else the default.
+				// re-upload would push: the watched revset (and its --branch, if any), else the default.
 				const revset = revsetArg || state?.revset || "trunk()..@";
 				try {
-					c.ui.notify(await previewUpload(c.cwd, revset), "info");
+					c.ui.notify(await previewUpload(c.cwd, revset, flagOverride ?? (revsetArg ? undefined : savedOverride)), "info");
 				} catch (e) {
 					c.ui.notify(e instanceof Error ? e.message : String(e), "error");
 				}
 				return;
 			}
-			if (state && !revsetArg) return stopWatcher("cancelled");
+			if (state && !revsetArg && !branchArg) return stopWatcher("cancelled");
 
-			const revset = revsetArg || "trunk()..@";
+			// `-b X` alone while watching re-targets the watched revset. Otherwise the arguments replace
+			// the watcher's revset and branch (no -b: back to inferring).
+			const revset = revsetArg || state?.revset || "trunk()..@";
 			try {
 				cfg = await resolveConfig(c.cwd);
 				gerrit = new Gerrit(cfg);
@@ -296,15 +323,17 @@ export default function piGerrit(pi: ExtensionAPI) {
 						sessionId: c.sessionManager.getSessionId(),
 						cwd: c.cwd,
 						revset,
+						...(branchArg ? { branch: branchArg } : {}),
 						selfId: self._account_id,
 						startedAt: new Date().toISOString(),
 						changes: {},
 					};
 				} else {
 					state.revset = revset;
+					state.branch = branchArg;
 				}
 				setStatus(`gerrit: uploading ${revset}…`);
-				const { output, tracked, untracked } = await uploadAndTrack(c.cwd, revset);
+				const { output, branch, tracked, untracked } = await uploadAndTrack(c.cwd, revset, flagOverride);
 				const untrackedNote = untracked.length
 					? `\n\nNot watched (can't match to a Gerrit change; check gerrit.review-url matches Gerrit's canonical web URL):\n` +
 						untracked.map((u) => `  ${u}`).join("\n")
@@ -315,7 +344,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 					return;
 				}
 				c.ui.notify(
-					`${output}\n\nWatching ${tracked.length} change(s):\n` +
+					`${output}\n\nWatching ${tracked.length} change(s) on ${branch.branch} (${branch.source}):\n` +
 						tracked.map((t) => `  ${t.number} ${t.subject}  ${gerrit!.changeUrl(t.number)}`).join("\n") +
 						untrackedNote,
 					untracked.length ? "warning" : "info",
@@ -338,22 +367,30 @@ export default function piGerrit(pi: ExtensionAPI) {
 		name: "gerrit_upload",
 		label: "Gerrit upload",
 		description:
-			"Upload jj changes to Gerrit (`jj gerrit upload -r <revset>`) and add the uploaded changes to the review watcher. Run it after addressing review comments. Defaults to the revset being watched.",
+			"Upload jj changes to Gerrit (`jj gerrit upload -r <revset> -b <branch>`) and add the uploaded changes to the review watcher. Run it after addressing review comments. Defaults to the revset being watched. The branch defaults to the watcher's --branch if one was set, else the closest ancestor bookmark tracked on the Gerrit remote; only pass `branch` if the user asked for a specific one.",
 		parameters: Type.Object({
 			revset: Type.Optional(Type.String({ description: "jj revset to upload; defaults to the watched revset" })),
+			branch: Type.Optional(Type.String({ description: "Gerrit branch to upload to; defaults to the watcher's branch or the inferred one" })),
 		}),
 		defaultActive: false,
 		async execute(_id, params, _signal, _onUpdate, c) {
 			if (!cfg) cfg = await resolveConfig(c.cwd);
 			if (!gerrit) gerrit = new Gerrit(cfg);
 			const revset = params.revset || state?.revset || "trunk()..@";
+			// Per call only: the watcher's saved branch is changed with /gerrit-review, not here.
+			const override: BranchChoice | undefined = params.branch
+				? { branch: params.branch, source: "branch parameter" }
+				: state?.branch
+					? { branch: state.branch, source: "set with --branch for this watcher" }
+					: undefined;
 			let text: string;
 			if (state) {
-				const { output, tracked, untracked } = await uploadAndTrack(state.cwd, revset);
-				text = `${output}\n\nTracked changes: ${tracked.map((t) => t.number).join(", ")}`;
+				const { output, branch, tracked, untracked } = await uploadAndTrack(state.cwd, revset, override);
+				text = `${output}\n\nUploaded to ${branch.branch} (${branch.source}). Tracked changes: ${tracked.map((t) => t.number).join(", ")}`;
 				if (untracked.length) text += `\nNot matched to a Gerrit change:\n${untracked.join("\n")}`;
 			} else {
-				text = await upload(c.cwd, revset);
+				const branch = await chooseBranch(c.cwd, revset, cfg, override);
+				text = `${await upload(c.cwd, revset, branch.branch)}\n\nUploaded to ${branch.branch} (${branch.source}).`;
 			}
 			return { content: [{ type: "text", text }], details: undefined };
 		},

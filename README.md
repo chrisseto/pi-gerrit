@@ -2,9 +2,10 @@
 
 A pi package for doing code review with jj and Gerrit.
 
-- `/gerrit-review [revset]` runs `jj gerrit upload -r <revset>` (default `trunk()..@`), then watches the uploaded changes.
+- `/gerrit-review [-b <branch>] [revset]` runs `jj gerrit upload -r <revset> -b <branch>` (default revset `trunk()..@`), then watches the uploaded changes. The branch is `-b`/`--branch` if given, else inferred from jj (see [Target branch](#target-branch)).
+- `/gerrit-review -b <branch>` while a watcher is running re-uploads the watched revset to that branch.
 - `/gerrit-review` with no arguments while a watcher is running stops it.
-- `/gerrit-review --dry-run [revset]` (or `-n`) runs `jj gerrit upload --dry-run` and lists each commit it would push with its Change-Id and whether it updates an existing Gerrit change or creates a new one. Nothing is pushed, and the watcher isn't started, stopped or changed. With no revset it previews the watched revset if one is running, else `trunk()..@`. Gerrit credentials are optional for a dry run; without them the existing-change lookup is skipped.
+- `/gerrit-review --dry-run [-b <branch>] [revset]` (or `-n`) runs `jj gerrit upload --dry-run` and lists the target branch (and how it was chosen) and each commit it would push with its Change-Id and whether it updates an existing Gerrit change or creates a new one. Nothing is pushed, and the watcher isn't started, stopped or changed. With no revset it previews the watched revset (and its `--branch`) if one is running, else `trunk()..@`. Gerrit credentials are optional for a dry run; without them the existing-change lookup is skipped.
 - Every 30s the extension polls Gerrit's REST API. When someone else comments or votes, it injects a prompt into the session once the agent is idle. The agent fixes the code with `jj new <change>` + `jj squash --into <change>`, re-uploads with the `gerrit_upload` tool, and resolves or replies to threads with `gerrit_reply`.
 - The watcher stops when every change is merged or abandoned. Its state is kept in `~/.pi/agent/pi-gerrit/watchers/<session>.json`, so it resumes when you resume the session.
 - The status line shows `gerrit: watching N/M open`.
@@ -43,17 +44,30 @@ Layout:
 
 ### jj (required)
 
-Where and how to push is jj's config, so `jj gerrit upload` run by hand does exactly what the extension does. `/gerrit-review` and `gerrit_upload` refuse to run until all three keys are set:
+Where and how to push is jj's config, so `jj gerrit upload` run by hand pushes to the same place. `/gerrit-review` and `gerrit_upload` refuse to run until both keys are set:
 
 ```sh
 jj config set --repo gerrit.default-remote gerrit
-jj config set --repo gerrit.default-remote-branch master
 jj config set --repo gerrit.review-url http://gerrit.example.com/
 ```
 
 - `gerrit.review-url` makes `jj gerrit upload` add `Link: <review-url>/id/I<id>` trailers instead of `Change-Id`. The extension also uses it as the REST base URL.
 - It must match Gerrit's canonical web URL (`gerrit.canonicalWebUrl` on the server). Gerrit only reads a `Link` trailer that starts with `<canonicalWebUrl>id/`. If they differ, Gerrit makes a new change on every upload, and the extension lists those commits as "not watched".
 - The Gerrit project comes from the remote's URL.
+
+### Target branch
+
+The branch each upload targets is inferred from the revset being uploaded: the closest ancestor commit with a bookmark *tracked* on the Gerrit remote (`main@gerrit`, `release-1.2@gerrit`, ...), i.e. the bookmarks in
+
+```
+heads(::(<revset>) & tracked_remote_bookmarks(remote=exact:"<gerrit.default-remote>"))
+```
+
+The name is passed to `jj gerrit upload` as `-b`. Local-only bookmarks and untracked remote bookmarks are ignored, so to target a branch, track it: `jj bookmark track release-1.2 --remote gerrit`.
+
+`gerrit.default-remote-branch` is optional. If set, it's used when no such ancestor exists, and to break a tie when the closest ancestors carry several tracked bookmarks (two bookmarks on one commit, or a merge of two branches). Without it, those cases are an error.
+
+To skip inference, pass `-b <branch>` / `--branch <branch>` (or `--branch=<branch>`) to `/gerrit-review`. The watcher keeps it, so the agent's re-uploads go to the same branch; a later `/gerrit-review <revset>` without `-b` goes back to inferring. The `gerrit_upload` tool also takes an optional `branch` for a single upload.
 
 ### pi
 

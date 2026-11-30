@@ -21,6 +21,8 @@ export interface WatchState {
 	sessionId: string;
 	cwd: string;
 	revset: string;
+	/** Target branch set with `/gerrit-review --branch`; re-uploads use it instead of inferring. */
+	branch?: string;
 	selfId: number;
 	startedAt: string;
 	changes: Record<string, WatchedChange>;

@@ -49,19 +49,77 @@ export async function uploadedCommits(cwd: string, revset: string, reviewUrl: st
 		});
 }
 
+/** A jj string literal (jj accepts JSON-style double-quoted strings). */
+const jjString = (s: string) => JSON.stringify(s);
+
+/** A target branch and how it was chosen, e.g. "closest tracked bookmark release@gerrit". */
+export interface BranchChoice {
+	branch: string;
+	source: string;
+}
+
 /**
- * `jj gerrit upload -r <revset>`. No --remote / -b: jj reads gerrit.default-remote and
- * gerrit.default-remote-branch itself, so this is exactly the command a person would run
- * (resolveConfig has already checked both are set).
+ * Pick the target branch from the bookmarks found on the closest ancestor(s) tracked on the
+ * Gerrit remote. `heads` has one entry per head commit, each listing that commit's bookmark names.
+ * One name wins outright. Several (two bookmarks on one commit, or a merge of two branches) are
+ * settled by `fallback` (gerrit.default-remote-branch) if it's among them. None falls back to
+ * `fallback`. Otherwise it's an error: there's no right answer to guess.
  */
-export async function upload(cwd: string, revset: string, opts: { dryRun?: boolean } = {}): Promise<string> {
-	const args = ["--no-pager", "--color=never", "gerrit", "upload", "-r", revset];
+export function pickBranch(heads: string[][], remote: string, revset: string, fallback?: string): BranchChoice {
+	const names = [...new Set(heads.flat())].sort();
+	if (names.length === 1) return { branch: names[0], source: `closest tracked bookmark ${names[0]}@${remote}` };
+	if (fallback && names.length === 0) {
+		return { branch: fallback, source: `gerrit.default-remote-branch; no ancestor has a bookmark tracked on ${remote}` };
+	}
+	if (fallback && names.includes(fallback)) {
+		return { branch: fallback, source: `gerrit.default-remote-branch, breaking a tie between ${names.join(", ")}` };
+	}
+	if (names.length === 0) {
+		throw new Error(
+			`Can't infer the target branch: no ancestor of '${revset}' has a bookmark tracked on remote "${remote}". ` +
+				`Pass --branch, track one (\`jj bookmark track <branch>@${remote}\`) or set a default: \`jj config set --repo gerrit.default-remote-branch <branch>\`.`,
+		);
+	}
+	throw new Error(
+		`Can't infer the target branch: the closest ancestors of '${revset}' tracked on remote "${remote}" have several bookmarks ` +
+			`(${names.join(", ")}). Pass --branch, or set gerrit.default-remote-branch to one of them to break the tie.`,
+	);
+}
+
+/**
+ * The Gerrit branch `revset` should land on: the closest ancestor commit(s) that carry a bookmark
+ * tracked on the Gerrit remote (e.g. `main@gerrit`), and that bookmark's name.
+ */
+export async function inferBranch(cwd: string, revset: string, remote: string, fallback?: string): Promise<BranchChoice> {
+	const r = jjString(remote);
+	const out = await jj(cwd, [
+		"log",
+		"--no-graph",
+		"-r",
+		`heads(::(${revset}) & tracked_remote_bookmarks(remote=exact:${r}))`,
+		"-T",
+		`remote_bookmarks.filter(|b| b.remote() == ${r} && b.tracked()).map(|b| b.name()).join(" ") ++ "\\n"`,
+	]);
+	const heads = out
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => line.split(" ").filter(Boolean));
+	return pickBranch(heads, remote, revset, fallback);
+}
+
+/**
+ * `jj gerrit upload -r <revset> -b <branch>`. No --remote: jj reads gerrit.default-remote itself
+ * (resolveConfig has already checked it's set). The branch is passed explicitly because it's
+ * inferred per revset (see inferBranch).
+ */
+export async function upload(cwd: string, revset: string, branch: string, opts: { dryRun?: boolean } = {}): Promise<string> {
+	const args = ["--no-pager", "--color=never", "gerrit", "upload", "-r", revset, "-b", branch];
 	if (opts.dryRun) args.push("--dry-run");
 	// The user's own environment and git config, untouched, except that git and ssh must never
 	// wait on a prompt that nobody can answer inside pi.
 	const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" };
 	const r = await run("jj", args, { cwd, env });
 	const output = `${r.stdout}${r.stderr}`.trim();
-	if (r.code !== 0) throw new Error(`jj gerrit upload -r '${revset}'${opts.dryRun ? " --dry-run" : ""} failed:\n${output}`);
+	if (r.code !== 0) throw new Error(`jj gerrit upload -r '${revset}' -b ${branch}${opts.dryRun ? " --dry-run" : ""} failed:\n${output}`);
 	return output;
 }

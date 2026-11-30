@@ -48,7 +48,7 @@ export const who = (a?: AccountInfo) => a?.name ?? a?.username ?? a?.email ?? (a
 
 /** A minimal Gerrit REST client (HTTP basic auth against `/a/`). */
 export class Gerrit {
-	constructor(private cfg: Pick<ResolvedConfig, "baseUrl" | "user" | "password" | "branch" | "project">) {}
+	constructor(private cfg: Pick<ResolvedConfig, "baseUrl" | "user" | "password" | "project">) {}
 
 	async request<T>(method: string, path: string, body?: unknown): Promise<T> {
 		const auth = Buffer.from(`${this.cfg.user}:${this.cfg.password}`).toString("base64");
@@ -74,9 +74,9 @@ export class Gerrit {
 		return this.request("GET", "accounts/self");
 	}
 
-	/** The change with this Change-Id on the target branch (and project, when known). Prefers an open one. */
-	async findChange(changeId: string): Promise<ChangeInfo | undefined> {
-		const q = [`change:${changeId}`, `branch:${this.cfg.branch}`];
+	/** The change with this Change-Id on `branch` (and project, when known). Prefers an open one. */
+	async findChange(changeId: string, branch: string): Promise<ChangeInfo | undefined> {
+		const q = [`change:${changeId}`, `branch:${branch}`];
 		if (this.cfg.project) q.push(`project:${this.cfg.project}`);
 		const found = await this.request<ChangeInfo[]>("GET", `changes/?q=${encodeURIComponent(q.join(" "))}`);
 		return found.find((c) => c.status === "NEW") ?? found[0];

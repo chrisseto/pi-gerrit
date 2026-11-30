@@ -18,7 +18,11 @@ export interface ResolvedConfig {
 	user: string;
 	password: string;
 	remote: string;
-	branch: string;
+	/**
+	 * jj's gerrit.default-remote-branch, if set. Optional: the target branch is inferred per upload
+	 * (see inferBranch); this is only the fallback and tie-breaker.
+	 */
+	defaultBranch?: string;
 	pollMs: number;
 }
 
@@ -91,17 +95,17 @@ export function projectFromRemoteUrl(raw: string): string | undefined {
 	return path ? decodeURIComponent(path) : undefined;
 }
 
-export const REQUIRED_JJ_KEYS = ["gerrit.default-remote", "gerrit.default-remote-branch", "gerrit.review-url"] as const;
+export const REQUIRED_JJ_KEYS = ["gerrit.default-remote", "gerrit.review-url"] as const;
 
 const JJ_KEY_EXAMPLES: Record<(typeof REQUIRED_JJ_KEYS)[number], string> = {
 	"gerrit.default-remote": "gerrit",
-	"gerrit.default-remote-branch": "main",
 	"gerrit.review-url": "https://gerrit.example.com/",
 };
 
 /**
  * Where and how to push lives in jj's config, so `jj gerrit upload` run by hand (or by the agent)
- * does exactly what the extension does. No guessing: all three keys must be set.
+ * does exactly what the extension does. No guessing: both keys must be set. The target branch is
+ * inferred from jj per upload; gerrit.default-remote-branch is optional (fallback / tie-breaker).
  *
  * With `requireCredentials: false` (dry runs), missing credentials aren't an error: `user` and
  * `password` come back empty and the caller skips REST calls.
@@ -119,7 +123,7 @@ export async function resolveConfig(cwd: string, opts: { requireCredentials?: bo
 		);
 	}
 	const remote = jjCfg["gerrit.default-remote"]!;
-	const branch = jjCfg["gerrit.default-remote-branch"]!;
+	const defaultBranch = await jjConfigGet(cwd, "gerrit.default-remote-branch");
 	const reviewUrl = jjCfg["gerrit.review-url"]!;
 
 	const remotes = new Map<string, string>();
@@ -151,7 +155,7 @@ export async function resolveConfig(cwd: string, opts: { requireCredentials?: bo
 		user: s.user ?? "",
 		password: s.httpPassword ?? "",
 		remote,
-		branch,
+		defaultBranch,
 		pollMs: Math.max(5, Number.isFinite(pollSec) && pollSec > 0 ? pollSec : 30) * 1000,
 	};
 }
