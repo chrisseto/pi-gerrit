@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inflateSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { run } from "../src/exec.ts";
-import { inferBranch } from "../src/jj.ts";
+import { inferBranch, landedImmutableConfig, upload, uploadedCommits } from "../src/jj.ts";
 
 const env = { ...process.env, JJ_CONFIG: "/dev/null", JJ_USER: "t", JJ_EMAIL: "t@t" };
 let root: string;
@@ -64,5 +65,45 @@ describe("inferBranch (jj integration)", () => {
 	it("errors when no ancestor has a tracked bookmark on that remote", async () => {
 		await expect(inferBranch(work, "@", "nope")).rejects.toThrow(/no ancestor/);
 		expect(await infer(work, "@", "nope", "master")).toBe("master");
+	});
+
+	describe("upload to a non-trunk branch", () => {
+		const remoteGit = () => join(root, "remote/.jj/repo/store/git");
+		/** Subject + parent of a commit in the remote's git store (loose objects only, which is all a fresh push makes). */
+		const readCommit = (id: string) => {
+			const raw = inflateSync(readFileSync(join(remoteGit(), "objects", id.slice(0, 2), id.slice(2)))).toString();
+			const [hdr, msg] = raw.slice(raw.indexOf("\0") + 1).split("\n\n", 2);
+			return { subject: msg.split("\n")[0], parent: hdr.match(/^parent (\w+)$/m)?.[1] };
+		};
+		const commitId = async (rev: string) => (await run("jj", ["log", "--no-graph", "-r", rev, "-T", "commit_id"], { cwd: work, env })).stdout;
+
+		beforeAll(async () => {
+			await sh(work, "config", "set", "--repo", "gerrit.default-remote", "gerrit");
+			await sh(work, "config", "set", "--repo", "gerrit.review-url", "http://gerrit.example/");
+		});
+
+		it("keeps the user's immutable_heads() and adds the remote's bookmarks", async () => {
+			expect(await landedImmutableConfig(work, "gerrit")).toEqual([
+				"--config",
+				`revset-aliases."immutable_heads()"="(builtin_immutable_heads()) | remote_bookmarks(remote=exact:\\"gerrit\\")"`,
+			]);
+		});
+
+		it("only lists commits that aren't on the remote yet", async () => {
+			// release@gerrit is tracked, so without the override it (and main@gerrit, as trunk() is
+			// root() with no config) would count as mutable and be uploaded again.
+			const commits = await uploadedCommits(work, "@", "http://gerrit.example/", "gerrit");
+			expect(commits.map((c) => c.subject)).toEqual(["feature", "local"]);
+		});
+
+		it("pushes on top of the remote branch without rewriting it", async () => {
+			await upload(work, "@", "release", "gerrit");
+			const head = readFileSync(join(remoteGit(), "refs/for/release"), "utf8").trim();
+			const feature = readCommit(head);
+			const local = readCommit(feature.parent!);
+			expect([feature.subject, local.subject]).toEqual(["feature", "local"]);
+			// The parent of the pushed stack is release@gerrit itself, unchanged (no Link trailer added).
+			expect(local.parent).toBe(await commitId("release@gerrit"));
+		});
 	});
 });

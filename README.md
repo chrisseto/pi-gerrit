@@ -67,6 +67,14 @@ The name is passed to `jj gerrit upload` as `-b`. Local-only bookmarks and untra
 
 `gerrit.default-remote-branch` is optional. If set, it's used when no such ancestor exists, and to break a tie when the closest ancestors carry several tracked bookmarks (two bookmarks on one commit, or a merge of two branches). Without it, those cases are an error.
 
+`jj gerrit upload -r X` always uploads `X` plus all its mutable ancestors, and jj's default `immutable_heads()` doesn't cover *tracked* remote bookmarks. Left alone, uploading on top of a tracked `release@gerrit` would rewrite the commits already on `release` (adding `Link` trailers) and push them as new changes. So every upload adds the Gerrit remote's bookmarks to your `immutable_heads()` for that one command:
+
+```
+--config 'revset-aliases."immutable_heads()"="(<your immutable_heads()>) | remote_bookmarks(remote=exact:\"gerrit\")"'
+```
+
+Your own `immutable_heads()` definition is kept; the remote's bookmarks are added to it. To get the same behaviour when running `jj gerrit upload` by hand, put that in your jj config.
+
 To skip inference, pass `-b <branch>` / `--branch <branch>` (or `--branch=<branch>`) to `/gerrit-review`. The watcher keeps it, so the agent's re-uploads go to the same branch; a later `/gerrit-review <revset>` without `-b` goes back to inferring. The `gerrit_upload` tool also takes an optional `branch` for a single upload.
 
 ### pi
@@ -83,7 +91,7 @@ Precedence: environment variable, then `.pi/settings.json` in the project, then 
 
 The extension's config never reaches the rest of the system:
 
-- **Push:** `gerrit_upload` runs plain `jj gerrit upload` with *your* git/jj config. It doesn't add credentials, set git config or change remotes. Your git must already be able to push (credential helper, `.netrc`, gitcookies, or SSH). The only additions are `GIT_TERMINAL_PROMPT=0` and SSH `BatchMode=yes`, so a missing credential fails with an error instead of hanging pi on a prompt.
+- **Push:** `gerrit_upload` runs `jj gerrit upload` with *your* git/jj config. It doesn't add credentials, set git config or change remotes. Your git must already be able to push (credential helper, `.netrc`, gitcookies, or SSH). The only additions are `GIT_TERMINAL_PROMPT=0` and SSH `BatchMode=yes`, so a missing credential fails with an error instead of hanging pi on a prompt, and a one-off `--config` that marks commits already on the Gerrit remote immutable (see [Target branch](#target-branch)).
 - **Env vars:** `GERRIT_*` variables are removed from `process.env` when the extension loads. Child processes (the agent's bash tool, jj, git, other extensions' subprocesses) never see them.
 - **HTTP password:** used only for REST calls made inside pi's process. It's never passed to a subprocess or written to disk by the extension.
 

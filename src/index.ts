@@ -166,8 +166,8 @@ export default function piGerrit(pi: ExtensionAPI) {
 		const pcfg = await resolveConfig(cwd, { requireCredentials: false });
 		const choice = await chooseBranch(cwd, revset, pcfg, override);
 		const branch = choice.branch;
-		const output = await upload(cwd, revset, branch, { dryRun: true });
-		const commits = await uploadedCommits(cwd, revset, pcfg.reviewUrl);
+		const output = await upload(cwd, revset, branch, pcfg.remote, { dryRun: true });
+		const commits = await uploadedCommits(cwd, revset, pcfg.reviewUrl, pcfg.remote);
 		const client = pcfg.user && pcfg.password ? new Gerrit(pcfg) : undefined;
 		const lines: string[] = [];
 		let lookupError: string | undefined;
@@ -212,8 +212,8 @@ export default function piGerrit(pi: ExtensionAPI) {
 	): Promise<{ output: string; branch: BranchChoice; tracked: WatchedChange[]; untracked: string[] }> => {
 		const choice = await chooseBranch(cwd, revset, cfg!, override);
 		const branch = choice.branch;
-		const output = await upload(cwd, revset, branch);
-		const commits = await uploadedCommits(cwd, revset, cfg!.reviewUrl);
+		const output = await upload(cwd, revset, branch, cfg!.remote);
+		const commits = await uploadedCommits(cwd, revset, cfg!.reviewUrl, cfg!.remote);
 		const tracked: WatchedChange[] = [];
 		// Commits we can't match to a Gerrit change: no usable Change-Id/Link trailer, or one Gerrit
 		// didn't read (gerrit.review-url doesn't match the server's canonical web URL).
@@ -390,7 +390,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 				if (untracked.length) text += `\nNot matched to a Gerrit change:\n${untracked.join("\n")}`;
 			} else {
 				const branch = await chooseBranch(c.cwd, revset, cfg, override);
-				text = `${await upload(c.cwd, revset, branch.branch)}\n\nUploaded to ${branch.branch} (${branch.source}).`;
+				text = `${await upload(c.cwd, revset, branch.branch, cfg.remote)}\n\nUploaded to ${branch.branch} (${branch.source}).`;
 			}
 			return { content: [{ type: "text", text }], details: undefined };
 		},

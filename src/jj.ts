@@ -1,4 +1,4 @@
-import { jj, run } from "./exec.ts";
+import { jj, jjConfigGet, run } from "./exec.ts";
 
 // Per commit: jj change id, Change-Id trailer values, Link trailer values, the id jj would
 // generate, and the subject. Tab-separated; multiple trailer values are joined with spaces.
@@ -37,9 +37,43 @@ export interface UploadedCommit {
 	subject: string;
 }
 
-/** The commits `jj gerrit upload -r <revset>` uploads: the revset plus its mutable ancestors. */
-export async function uploadedCommits(cwd: string, revset: string, reviewUrl: string): Promise<UploadedCommit[]> {
-	const out = await jj(cwd, ["log", "--no-graph", "-r", `mutable() & ::(${revset})`, "-T", TRAILER_TEMPLATE]);
+/** A jj string literal (jj accepts JSON-style double-quoted strings). */
+const jjString = (s: string) => JSON.stringify(s);
+
+const IMMUTABLE_HEADS_KEY = 'revset-aliases."immutable_heads()"';
+
+/**
+ * `--config` args that make every commit already on the Gerrit remote immutable, on top of the
+ * user's own `immutable_heads()`.
+ *
+ * `jj gerrit upload -r X` uploads `mutable()::X`, whatever X is, and adds a Link trailer to every
+ * uploaded commit that lacks one. jj's default immutable set covers trunk() and *untracked* remote
+ * bookmarks, but not tracked ones. So with a tracked `release@gerrit`, commits that have already
+ * landed on release would be rewritten and pushed again as new changes. Marking the remote's
+ * bookmarks immutable is the only way to keep them out.
+ */
+export async function landedImmutableConfig(cwd: string, remote: string): Promise<string[]> {
+	// jj's own default is `builtin_immutable_heads()`, so this is set unless jj is very broken.
+	const current = (await jjConfigGet(cwd, IMMUTABLE_HEADS_KEY)) ?? "builtin_immutable_heads()";
+	const value = `(${current}) | remote_bookmarks(remote=exact:${jjString(remote)})`;
+	// The --config value is a TOML expression; a JSON string is a valid TOML basic string.
+	return ["--config", `${IMMUTABLE_HEADS_KEY}=${JSON.stringify(value)}`];
+}
+
+/**
+ * The commits `jj gerrit upload -r <revset>` uploads: the revset plus its mutable ancestors, with
+ * the same immutability override `upload` uses.
+ */
+export async function uploadedCommits(cwd: string, revset: string, reviewUrl: string, remote: string): Promise<UploadedCommit[]> {
+	const out = await jj(cwd, [
+		...(await landedImmutableConfig(cwd, remote)),
+		"log",
+		"--no-graph",
+		"-r",
+		`mutable() & ::(${revset})`,
+		"-T",
+		TRAILER_TEMPLATE,
+	]);
 	return out
 		.split("\n")
 		.filter(Boolean)
@@ -48,9 +82,6 @@ export async function uploadedCommits(cwd: string, revset: string, reviewUrl: st
 			return { jjChangeId, changeId: gerritChangeId(changeIds, links, generated, reviewUrl), subject };
 		});
 }
-
-/** A jj string literal (jj accepts JSON-style double-quoted strings). */
-const jjString = (s: string) => JSON.stringify(s);
 
 /** A target branch and how it was chosen, e.g. "closest tracked bookmark release@gerrit". */
 export interface BranchChoice {
@@ -110,10 +141,27 @@ export async function inferBranch(cwd: string, revset: string, remote: string, f
 /**
  * `jj gerrit upload -r <revset> -b <branch>`. No --remote: jj reads gerrit.default-remote itself
  * (resolveConfig has already checked it's set). The branch is passed explicitly because it's
- * inferred per revset (see inferBranch).
+ * inferred per revset (see inferBranch). `remote` is only used to keep commits already on it
+ * immutable (see landedImmutableConfig).
  */
-export async function upload(cwd: string, revset: string, branch: string, opts: { dryRun?: boolean } = {}): Promise<string> {
-	const args = ["--no-pager", "--color=never", "gerrit", "upload", "-r", revset, "-b", branch];
+export async function upload(
+	cwd: string,
+	revset: string,
+	branch: string,
+	remote: string,
+	opts: { dryRun?: boolean } = {},
+): Promise<string> {
+	const args = [
+		"--no-pager",
+		"--color=never",
+		...(await landedImmutableConfig(cwd, remote)),
+		"gerrit",
+		"upload",
+		"-r",
+		revset,
+		"-b",
+		branch,
+	];
 	if (opts.dryRun) args.push("--dry-run");
 	// The user's own environment and git config, untouched, except that git and ssh must never
 	// wait on a prompt that nobody can answer inside pi.
