@@ -1,4 +1,8 @@
+import type { AutocompleteProviderFactory } from "@earendil-works/pi-coding-agent";
 import { jj, jjConfigGet } from "./exec.ts";
+
+/** pi-tui's AutocompleteProvider, taken from pi's own types so pi-tui needn't be a dependency. */
+type AutocompleteProvider = Parameters<AutocompleteProviderFactory>[0];
 
 /** Same shape as pi-tui's AutocompleteItem (kept local so pi-tui needn't be a dependency). */
 export interface CompletionItem {
@@ -79,6 +83,58 @@ export function completeReviewArgs(text: string, data: CompletionData): Completi
 	for (const b of [...data.bookmarks].sort()) if (b.startsWith(word)) add(`${head}${b} `, b, "bookmark");
 	if (!word) addFlags();
 	return items.length ? items : null;
+}
+
+/**
+ * The argument text of a `/gerrit-review ...` line (everything after the command name), or
+ * undefined if the text before the cursor isn't one. pi may suffix a command name that several
+ * extensions register (`/gerrit-review:2`).
+ */
+export function reviewArgumentText(textBeforeCursor: string): string | undefined {
+	const m = textBeforeCursor.trimStart().match(/^\/gerrit-review(?::\d+)?\s([\s\S]*)$/);
+	return m?.[1];
+}
+
+/**
+ * Wraps pi's editor autocomplete so `/gerrit-review` arguments complete from `complete` alone.
+ *
+ * pi's built-in provider checks for an `@path` file reference before anything else, so in
+ * `/gerrit-review @-` the `@` (jj's working-copy revision) opened the file picker and the
+ * command's own completions never ran. Inside the arguments we answer directly instead, and also
+ * apply the completion ourselves: pi's applyCompletion special-cases prefixes starting with `@`
+ * (file attachments) or `/`, which revsets can do. Everything else goes to `current`.
+ */
+export function reviewAutocompleteProvider(
+	complete: (argumentText: string) => Promise<CompletionItem[] | null>,
+): AutocompleteProviderFactory {
+	return (current: AutocompleteProvider): AutocompleteProvider => {
+		const ours = new WeakSet<object>();
+		return {
+			triggerCharacters: current.triggerCharacters,
+			async getSuggestions(lines, cursorLine, cursorCol, options) {
+				const args = reviewArgumentText((lines[cursorLine] ?? "").slice(0, cursorCol));
+				if (args === undefined) return current.getSuggestions(lines, cursorLine, cursorCol, options);
+				const items = await complete(args);
+				if (!items?.length || options.signal.aborted) return null;
+				for (const item of items) ours.add(item);
+				return { items, prefix: args };
+			},
+			applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+				if (!ours.has(item)) return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+				const line = lines[cursorLine] ?? "";
+				const start = cursorCol - prefix.length;
+				const next = [...lines];
+				next[cursorLine] = line.slice(0, start) + item.value + line.slice(cursorCol);
+				return { lines: next, cursorLine, cursorCol: start + item.value.length };
+			},
+			shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
+				// Tab in the arguments asks for a "forced" file completion; let it through so it
+				// reaches getSuggestions above and shows our completions instead.
+				if (reviewArgumentText((lines[cursorLine] ?? "").slice(0, cursorCol)) !== undefined) return true;
+				return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true;
+			},
+		};
+	};
 }
 
 const CACHE_MS = 10_000;

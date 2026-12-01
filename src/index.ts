@@ -24,7 +24,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { parseReviewArgs } from "./args.ts";
-import { completeReviewArgs, loadCompletionData } from "./complete.ts";
+import { completeReviewArgs, loadCompletionData, reviewAutocompleteProvider } from "./complete.ts";
 import { captureEnv, type ResolvedConfig, resolveConfig } from "./config.ts";
 import { Gerrit } from "./gerrit.ts";
 import { type BranchChoice, inferBranch, upload, uploadedCommits } from "./jj.ts";
@@ -257,9 +257,19 @@ export default function piGerrit(pi: ExtensionAPI) {
 
 	// ---- lifecycle -------------------------------------------------------------------------
 
+	/** Completions for `/gerrit-review` arguments; see complete.ts. */
+	const completeArgs = async (prefix: string) => {
+		const cwd = state?.cwd ?? ctx?.cwd ?? process.cwd();
+		const data = await loadCompletionData(cwd, cfg?.remote);
+		return completeReviewArgs(prefix, { ...data, watchedRevset: state?.revset });
+	};
+
 	pi.on("session_start", async (_event, c) => {
 		ctx = c;
 		resumeError = undefined;
+		// Keep `@` in revsets from opening the file picker. pi drops editor wrappers whenever the
+		// session changes or reloads, so this is added on every session_start.
+		c.ui.addAutocompleteProvider(reviewAutocompleteProvider(completeArgs));
 		setToolsActive(false);
 		const saved = loadState(c.sessionManager.getSessionId());
 		if (!saved) return renderStatus();
@@ -298,11 +308,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 	pi.registerCommand("gerrit-review", {
 		description:
 			"Upload a jj revset to Gerrit and watch it for reviews (--dry-run: preview only; -b/--branch: target branch instead of inferring it; no args while watching: stop)",
-		getArgumentCompletions: async (prefix) => {
-			const cwd = state?.cwd ?? ctx?.cwd ?? process.cwd();
-			const data = await loadCompletionData(cwd, cfg?.remote);
-			return completeReviewArgs(prefix, { ...data, watchedRevset: state?.revset });
-		},
+		getArgumentCompletions: completeArgs,
 		handler: async (args, c) => {
 			ctx = c;
 			let parsed: ReturnType<typeof parseReviewArgs>;
