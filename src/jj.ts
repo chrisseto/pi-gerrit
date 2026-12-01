@@ -151,23 +151,57 @@ export async function upload(
 	remote: string,
 	opts: { dryRun?: boolean } = {},
 ): Promise<string> {
-	const args = [
-		"--no-pager",
-		"--color=never",
-		...(await landedImmutableConfig(cwd, remote)),
-		"gerrit",
-		"upload",
-		"-r",
-		revset,
-		"-b",
-		branch,
-	];
-	if (opts.dryRun) args.push("--dry-run");
+	const immutable = await landedImmutableConfig(cwd, remote);
 	// The user's own environment and git config, untouched, except that git and ssh must never
 	// wait on a prompt that nobody can answer inside pi.
 	const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes" };
-	const r = await run("jj", args, { cwd, env });
-	const output = `${r.stdout}${r.stderr}`.trim();
-	if (r.code !== 0) throw new Error(`jj gerrit upload -r '${revset}' -b ${branch}${opts.dryRun ? " --dry-run" : ""} failed:\n${output}`);
-	return output;
+	const push = async (rev: string) => {
+		const args = ["--no-pager", "--color=never", ...immutable, "gerrit", "upload", "-r", rev, "-b", branch];
+		if (opts.dryRun) args.push("--dry-run");
+		const r = await run("jj", args, { cwd, env });
+		return { code: r.code, output: `${r.stdout}${r.stderr}`.trim() };
+	};
+	const fail = (rev: string, output: string) =>
+		new Error(`jj gerrit upload -r '${rev}' -b ${branch}${opts.dryRun ? " --dry-run" : ""} failed:\n${output}`);
+
+	const first = await push(revset);
+	if (first.code === 0) return first.output;
+	if (!isOnlyNoNewChanges(first.output)) throw fail(revset, first.output);
+
+	// Gerrit already has the head jj pushed. jj pushes heads one at a time and stops at the first
+	// rejection, so with several heads the rest may not have been pushed: push each one on its own.
+	const heads = (await jj(cwd, ["log", "--no-graph", "-r", `heads(${revset})`, "-T", 'commit_id ++ "\\n"'])).split("\n").filter(Boolean);
+	if (heads.length <= 1) return `${first.output}\n\n${UP_TO_DATE_NOTE}`;
+	const outputs: string[] = [];
+	for (const head of heads) {
+		const r = await push(head);
+		if (r.code !== 0 && !isOnlyNoNewChanges(r.output)) throw fail(head, r.output);
+		outputs.push(r.output);
+	}
+	return `${outputs.join("\n")}\n\n${UP_TO_DATE_NOTE}`;
+}
+
+const UP_TO_DATE_NOTE = "Gerrit already had some of these commits (no new changes); that's fine, they're up to date.";
+
+/** The refs a `jj gerrit upload` push was rejected for, from jj's "The remote rejected the following updates:" list. */
+export function rejectedRefs(output: string): { ref: string; reason?: string }[] {
+	const at = output.indexOf("The remote rejected the following updates:");
+	if (at < 0) return [];
+	const refs: { ref: string; reason?: string }[] = [];
+	for (const line of output.slice(at).split("\n").slice(1)) {
+		const m = line.match(/^\s+(\S+)(?: \(reason: (.*)\))?$/);
+		if (!m) break;
+		refs.push({ ref: m[1], ...(m[2] !== undefined ? { reason: m[2] } : {}) });
+	}
+	return refs;
+}
+
+/**
+ * Gerrit answers a push of commits it already has with "no new changes", and jj then exits 1.
+ * Re-uploading an unchanged stack is normal (`/gerrit-review` twice, or the agent re-uploading
+ * after a reply-only review), so that one rejection counts as success.
+ */
+export function isOnlyNoNewChanges(output: string): boolean {
+	const refs = rejectedRefs(output);
+	return refs.length > 0 && refs.every((r) => r.reason === "no new changes");
 }

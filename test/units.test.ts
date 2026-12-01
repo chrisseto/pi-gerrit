@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseReviewArgs } from "../src/args.ts";
 import { projectFromRemoteUrl } from "../src/config.ts";
-import { gerritChangeId, pickBranch } from "../src/jj.ts";
+import { gerritChangeId, isOnlyNoNewChanges, pickBranch, rejectedRefs } from "../src/jj.ts";
 import { buildThreads } from "../src/threads.ts";
 
 describe("parseReviewArgs", () => {
@@ -77,6 +77,27 @@ describe("buildThreads", () => {
 			["1", "2", false],
 			["3", "3", true],
 		]);
+	});
+});
+
+describe("push rejections", () => {
+	// Verbatim `jj gerrit upload` output (jj 0.46) when Gerrit already has the commits.
+	const noNew = `Found 1 heads to push to Gerrit (remote 'gerrit'), target branch 'main'.
+Pushing smxonulx ada96d60 feature
+Warning: The remote rejected the following updates:
+  refs/for/main (reason: no new changes)
+Hint: Try checking if you have permission to push to all the bookmarks.
+Error: Failed to push all changes to gerrit`;
+
+	it("parses jj's rejected-ref list", () => {
+		expect(rejectedRefs(noNew)).toEqual([{ ref: "refs/for/main", reason: "no new changes" }]);
+		expect(rejectedRefs("Error: something else")).toEqual([]);
+	});
+	it("only 'no new changes' counts as success", () => {
+		expect(isOnlyNoNewChanges(noNew)).toBe(true);
+		expect(isOnlyNoNewChanges(noNew.replace("no new changes", "prohibited by Gerrit"))).toBe(false);
+		expect(isOnlyNoNewChanges("Error: Internal git error while pushing to gerrit")).toBe(false);
+		expect(isOnlyNoNewChanges(noNew.replace("(reason: no new changes)", ""))).toBe(false);
 	});
 });
 

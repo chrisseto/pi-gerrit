@@ -10,6 +10,7 @@ A pi package for doing code review with jj and Gerrit.
 - Every 30s the extension polls Gerrit's REST API. When someone else comments or votes, it injects a prompt into the session once the agent is idle. The agent fixes the code with `jj new <change>` + `jj squash --into <change>`, re-uploads with the `gerrit_upload` tool, and resolves or replies to threads with `gerrit_reply`.
 - The watcher stops when every change is merged or abandoned. Its state is kept in `~/.pi/agent/pi-gerrit/watchers/<session>.json`, so it resumes when you resume the session.
 - The status line shows `gerrit: watching N/M open` whenever a watcher is running, including right after a resumed session picks it back up (`gerrit: resuming watcher…` while it reconnects). Poll errors are appended (`… · error: …`) without hiding that the watcher is still running. If a saved watcher can't be resumed, the status line says so.
+- Uploading is idempotent. Gerrit rejects a push of commits it already has with `no new changes`, and `jj gerrit upload` then exits non-zero. The extension treats that as success and goes on to watch the changes. Any other rejection is still an error.
 
 ## Install
 

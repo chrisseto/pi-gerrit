@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { run } from "../src/exec.ts";
 import { loadCompletionData } from "../src/complete.ts";
 import { inferBranch, landedImmutableConfig, upload, uploadedCommits } from "../src/jj.ts";
@@ -113,6 +113,54 @@ describe("inferBranch (jj integration)", () => {
 			expect([feature.subject, local.subject]).toEqual(["feature", "local"]);
 			// The parent of the pushed stack is release@gerrit itself, unchanged (no Link trailer added).
 			expect(local.parent).toBe(await commitId("release@gerrit"));
+		});
+
+		describe("when Gerrit rejects the push", () => {
+			// Stand-in for Gerrit: a proc-receive hook that rejects every refs/for/* update with the
+			// reason in reject-reason.txt (Gerrit says "no new changes" for commits it already has).
+			const reasonFile = () => join(remoteGit(), "reject-reason.txt");
+			beforeAll(() => {
+				const hook = join(remoteGit(), "hooks", "proc-receive");
+				mkdirSync(dirname(hook), { recursive: true });
+				writeFileSync(
+					hook,
+					`#!/usr/bin/env python3
+import sys
+r, w = sys.stdin.buffer, sys.stdout.buffer
+def read():
+    n = int(r.read(4), 16)
+    return None if n == 0 else r.read(n - 4)
+def write(s=None):
+    if s is None: w.write(b"0000")
+    else:
+        b = s.encode() + b"\\n"; w.write(b"%04x" % (len(b) + 4) + b)
+    w.flush()
+while read() is not None: pass
+write("version=1"); write()
+refs = []
+while (p := read()) is not None: refs.append(p.decode().split()[2])
+reason = open(${JSON.stringify(reasonFile())}).read().strip()
+for ref in refs: write(f"ng {ref} {reason}")
+write()
+`,
+				);
+				chmodSync(hook, 0o755);
+				appendFileSync(join(remoteGit(), "config"), "[receive]\n\tprocReceiveRefs = refs/for\n");
+			});
+			// Real Gerrit never keeps refs/for/* refs. Left over from the previous push, git would see
+			// nothing to send and never reach the hook.
+			beforeEach(() => rmSync(join(remoteGit(), "refs/for/release"), { force: true }));
+
+			it("treats 'no new changes' as success, so re-uploading is idempotent", async () => {
+				writeFileSync(reasonFile(), "no new changes");
+				const out = await upload(work, "@", "release", "gerrit");
+				expect(out).toMatch(/no new changes/);
+				expect(out).toMatch(/up to date/);
+			});
+			it("still fails on any other rejection", async () => {
+				writeFileSync(reasonFile(), "prohibited by Gerrit: not permitted");
+				await expect(upload(work, "@", "release", "gerrit")).rejects.toThrow(/not permitted/);
+			});
 		});
 	});
 });
