@@ -53,15 +53,23 @@ export default function piGerrit(pi: ExtensionAPI) {
 	const setStatus = (text?: string) => ctx?.ui.setStatus(STATUS_KEY, text);
 	const notify = (msg: string, level: "info" | "warning" | "error" = "info") => ctx?.ui.notify(msg, level);
 
+	/** Set when a saved watcher couldn't be resumed: its state is kept, so say so instead of showing nothing. */
+	let resumeError: string | undefined;
+
 	const renderStatus = () => {
-		if (!state) return setStatus(undefined);
-		const all = Object.values(state.changes);
-		const open = all.filter((c) => c.status === "NEW").length;
 		const th = ctx?.ui.theme;
 		const color = (k: "accent" | "warning" | "error" | "muted", s: string) => (th ? th.fg(k as any, s) : s);
-		if (lastError) return setStatus(color("error", `gerrit: ${lastError.slice(0, 60)}`));
+		if (!state) {
+			return setStatus(resumeError ? color("error", `gerrit: watcher not resumed (${resumeError.slice(0, 60)})`) : undefined);
+		}
+		const all = Object.values(state.changes);
+		const open = all.filter((c) => c.status === "NEW").length;
+		const watching = `gerrit: watching ${open}/${all.length} open`;
+		// Errors are usually transient (network, Gerrit restart) and the timer keeps going, so keep
+		// "watching" in front of them.
+		if (lastError) return setStatus(color("error", `${watching} · error: ${lastError.slice(0, 60)}`));
 		if (dispatchInFlight) return setStatus(color("warning", `gerrit: addressing review (${open}/${all.length} open)`));
-		setStatus(color("accent", `gerrit: watching ${open}/${all.length} open`));
+		setStatus(color("accent", watching));
 	};
 
 	const setToolsActive = (active: boolean) => {
@@ -77,6 +85,7 @@ export default function piGerrit(pi: ExtensionAPI) {
 		state = undefined;
 		dispatchInFlight = false;
 		lastError = undefined;
+		resumeError = undefined;
 		setStatus(undefined);
 		setToolsActive(false);
 		notify(`Gerrit watcher stopped: ${reason}`);
@@ -250,9 +259,12 @@ export default function piGerrit(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, c) => {
 		ctx = c;
+		resumeError = undefined;
 		setToolsActive(false);
 		const saved = loadState(c.sessionManager.getSessionId());
-		if (!saved) return;
+		if (!saved) return renderStatus();
+		// Show the watcher straight away; resolving config runs jj and can take a moment.
+		setStatus(`gerrit: resuming watcher (${Object.keys(saved.changes).length} change(s))…`);
 		try {
 			cfg = await resolveConfig(saved.cwd);
 			gerrit = new Gerrit(cfg);
@@ -260,6 +272,8 @@ export default function piGerrit(pi: ExtensionAPI) {
 			notify(`Resuming Gerrit watcher for ${Object.keys(saved.changes).length} change(s).`);
 			startTimer();
 		} catch (e) {
+			resumeError = e instanceof Error ? e.message.split("\n")[0] : String(e);
+			renderStatus();
 			notify(`Could not resume Gerrit watcher: ${e instanceof Error ? e.message : e}`, "error");
 		}
 	});
