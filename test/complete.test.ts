@@ -19,13 +19,14 @@ const values = (text: string, d: CompletionData = data) => completeReviewArgs(te
 
 describe("completeReviewArgs", () => {
 	it("offers revsets, bookmarks and flags on empty input", () => {
-		expect(values("")).toEqual(["trunk()..@ ", "@ ", "@- ", "feature ", "main ", "--dry-run ", "--branch "]);
+		expect(values("")).toEqual(["@ ", "@- ", "feature ", "main ", "--dry-run ", "--branch "]);
 	});
 	it("puts the watched revset first", () => {
-		expect(values("", { ...data, watchedRevset: "feature" })?.slice(0, 2)).toEqual(["feature ", "trunk()..@ "]);
+		expect(values("", { ...data, watchedRevset: "feature" })?.slice(0, 2)).toEqual(["feature ", "@ "]);
 	});
 	it("filters revsets by the last word, keeping what came before", () => {
-		expect(values("-n tr")).toEqual(["-n trunk()..@ "]);
+		expect(values("-n @-")).toEqual(["-n @- "]);
+		expect(values("-n tr")).toBeNull();
 		expect(values("-n f")).toEqual(["-n feature "]);
 	});
 	it("completes flags, by name or alias, skipping ones already given", () => {
