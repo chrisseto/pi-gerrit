@@ -156,6 +156,27 @@ export async function inferBranch(cwd: string, revset: string, remote: string, f
 }
 
 /**
+ * `name@remote` as a jj revset symbol, e.g. `feat/nogo@gerrit`. Bookmark names like `feat/x`,
+ * `v1.2` or `a+b` parse as-is; anything else (or anything containing `..`/`::`, which would parse
+ * as a range) is quoted.
+ */
+export function remoteBookmarkSymbol(name: string, remote: string): string {
+	const q = (s: string) => (/^[\w./+-]+$/.test(s) && !s.includes("..") ? s : jjString(s));
+	return `${q(name)}@${q(remote)}`;
+}
+
+/**
+ * The revset uploaded when none is given: everything between the target branch on Gerrit and @,
+ * e.g. `feat/nogo@gerrit..@`. If that bookmark doesn't exist yet (`--branch` naming a new
+ * branch), falls back to `trunk()..@`.
+ */
+export async function defaultRevset(cwd: string, branch: string, remote: string): Promise<string> {
+	const symbol = remoteBookmarkSymbol(branch, remote);
+	const found = await jj(cwd, ["log", "--no-graph", "-r", `present(${symbol})`, "-T", '"x"']);
+	return found ? `${symbol}..@` : "trunk()..@";
+}
+
+/**
  * `jj gerrit upload -r <revset> -b <branch>`. No --remote: jj reads gerrit.default-remote itself
  * (resolveConfig has already checked it's set). The branch is passed explicitly because it's
  * inferred per revset (see inferBranch). `remote` is only used to keep commits already on it

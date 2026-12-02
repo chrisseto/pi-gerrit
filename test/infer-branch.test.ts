@@ -5,7 +5,7 @@ import { inflateSync } from "node:zlib";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { run } from "../src/exec.ts";
 import { loadCompletionData } from "../src/complete.ts";
-import { inferBranch, landedImmutableConfig, upload, uploadedCommits } from "../src/jj.ts";
+import { defaultRevset, inferBranch, landedImmutableConfig, upload, uploadedCommits } from "../src/jj.ts";
 
 const env = { ...process.env, JJ_CONFIG: "/dev/null", JJ_USER: "t", JJ_EMAIL: "t@t" };
 let root: string;
@@ -113,6 +113,14 @@ describe("inferBranch (jj integration)", () => {
 			expect([feature.subject, local.subject]).toEqual(["feature", "local"]);
 			// The parent of the pushed stack is release@gerrit itself, unchanged (no Link trailer added).
 			expect(local.parent).toBe(await commitId("release@gerrit"));
+		});
+
+		it("defaults to <branch>@<remote>..@, or trunk()..@ for a branch not on the remote yet", async () => {
+			expect(await defaultRevset(work, "release", "gerrit")).toBe("release@gerrit..@");
+			expect(await defaultRevset(work, "brand-new", "gerrit")).toBe("trunk()..@");
+			// The default really is just the unlanded stack.
+			const commits = await uploadedCommits(work, "release@gerrit..@", "http://gerrit.example/", "gerrit");
+			expect(commits.map((c) => c.subject)).toEqual(["feature", "local"]);
 		});
 
 		it("accepts a revset that names commits already on the branch", async () => {

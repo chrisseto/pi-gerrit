@@ -28,7 +28,7 @@ const FLAGS = [
 ];
 
 const REVSETS = [
-	{ revset: "trunk()..@", description: "default: everything between trunk and @" },
+	{ revset: "trunk()..@", description: "everything between trunk and @" },
 	{ revset: "@", description: "the working-copy change (and its mutable ancestors)" },
 	{ revset: "@-", description: "the parent of @ (and its mutable ancestors)" },
 ];

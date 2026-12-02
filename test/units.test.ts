@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseReviewArgs } from "../src/args.ts";
 import { projectFromRemoteUrl } from "../src/config.ts";
-import { gerritChangeId, isOnlyNoNewChanges, pickBranch, rejectedRefs } from "../src/jj.ts";
+import { gerritChangeId, isOnlyNoNewChanges, pickBranch, rejectedRefs, remoteBookmarkSymbol } from "../src/jj.ts";
 import { buildThreads } from "../src/threads.ts";
 
 describe("parseReviewArgs", () => {
@@ -77,6 +77,19 @@ describe("buildThreads", () => {
 			["1", "2", false],
 			["3", "3", true],
 		]);
+	});
+});
+
+describe("remoteBookmarkSymbol", () => {
+	it.each([
+		["feat/nogo", "gerrit", "feat/nogo@gerrit"],
+		["v1.2", "origin", "v1.2@origin"],
+		["a+b", "gerrit", "a+b@gerrit"],
+		["we ird", "gerrit", '"we ird"@gerrit'],
+		["x..y", "gerrit", '"x..y"@gerrit'],
+		["main", "my remote", 'main@"my remote"'],
+	])("%s@%s", (name, remote, symbol) => {
+		expect(remoteBookmarkSymbol(name, remote)).toBe(symbol);
 	});
 });
 
