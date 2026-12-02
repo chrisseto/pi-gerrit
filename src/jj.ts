@@ -64,13 +64,30 @@ export async function landedImmutableConfig(cwd: string, remote: string): Promis
  * The commits `jj gerrit upload -r <revset>` uploads: the revset plus its mutable ancestors, with
  * the same immutability override `upload` uses.
  */
+/**
+ * The revset actually passed to `jj gerrit upload -r`, given what the user asked for.
+ *
+ * jj refuses commits *named* in -r that it can't upload, even though it quietly skips the same
+ * commits when it adds ancestors itself:
+ * - immutable ones ("Commit … is immutable"). With landedImmutableConfig, commits already on a
+ *   Gerrit branch are immutable, and `trunk()..@` still names them when the stack sits on a
+ *   non-trunk branch (`feat/x@gerrit` lies between trunk and @). They're already uploaded.
+ * - an empty, undescribed working-copy commit ("Refusing to upload revision … because it is
+ *   empty"), which `trunk()..@` names whenever you've just run `jj new`. Without it, jj uploads
+ *   its parent, as plain `jj gerrit upload` does.
+ * `immutable()` must be evaluated with the same landedImmutableConfig override.
+ */
+export function uploadRevset(revset: string): string {
+	return `(${revset}) ~ immutable() ~ (empty() & description(exact:""))`;
+}
+
 export async function uploadedCommits(cwd: string, revset: string, reviewUrl: string, remote: string): Promise<UploadedCommit[]> {
 	const out = await jj(cwd, [
 		...(await landedImmutableConfig(cwd, remote)),
 		"log",
 		"--no-graph",
 		"-r",
-		`mutable() & ::(${revset})`,
+		`mutable() & ::(${uploadRevset(revset)})`,
 		"-T",
 		TRAILER_TEMPLATE,
 	]);
@@ -164,13 +181,16 @@ export async function upload(
 	const fail = (rev: string, output: string) =>
 		new Error(`jj gerrit upload -r '${rev}' -b ${branch}${opts.dryRun ? " --dry-run" : ""} failed:\n${output}`);
 
-	const first = await push(revset);
+	const toPush = uploadRevset(revset);
+	const first = await push(toPush);
 	if (first.code === 0) return first.output;
 	if (!isOnlyNoNewChanges(first.output)) throw fail(revset, first.output);
 
 	// Gerrit already has the head jj pushed. jj pushes heads one at a time and stops at the first
 	// rejection, so with several heads the rest may not have been pushed: push each one on its own.
-	const heads = (await jj(cwd, ["log", "--no-graph", "-r", `heads(${revset})`, "-T", 'commit_id ++ "\\n"'])).split("\n").filter(Boolean);
+	const heads = (await jj(cwd, [...immutable, "log", "--no-graph", "-r", `heads(${toPush})`, "-T", 'commit_id ++ "\\n"']))
+		.split("\n")
+		.filter(Boolean);
 	if (heads.length <= 1) return `${first.output}\n\n${UP_TO_DATE_NOTE}`;
 	const outputs: string[] = [];
 	for (const head of heads) {

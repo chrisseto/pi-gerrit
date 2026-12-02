@@ -115,6 +115,27 @@ describe("inferBranch (jj integration)", () => {
 			expect(local.parent).toBe(await commitId("release@gerrit"));
 		});
 
+		it("accepts a revset that names commits already on the branch", async () => {
+			// With trunk() unset (root), `root()..@` includes release@gerrit's commit, now immutable.
+			const out = await upload(work, "root()..@", "release", "gerrit", { dryRun: true });
+			expect(out).toMatch(/Would push .* feature/);
+			const commits = await uploadedCommits(work, "root()..@", "http://gerrit.example/", "gerrit");
+			expect(commits.map((c) => c.subject)).toEqual(["feature", "local"]);
+		});
+
+		it("skips an empty working-copy commit left by `jj new`", async () => {
+			await sh(work, "new");
+			try {
+				const out = await upload(work, "root()..@", "release", "gerrit", { dryRun: true });
+				expect(out).toMatch(/Would push .* feature/);
+				const commits = await uploadedCommits(work, "root()..@", "http://gerrit.example/", "gerrit");
+				expect(commits.map((c) => c.subject)).toEqual(["feature", "local"]);
+			} finally {
+				// Moving off the empty, undescribed commit abandons it.
+				await sh(work, "edit", "@-");
+			}
+		});
+
 		describe("when Gerrit rejects the push", () => {
 			// Stand-in for Gerrit: a proc-receive hook that rejects every refs/for/* update with the
 			// reason in reject-reason.txt (Gerrit says "no new changes" for commits it already has).
